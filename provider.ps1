@@ -57,7 +57,9 @@ try {
         $content=[Security.Cryptography.Pkcs.ContentInfo]::new([Convert]::FromBase64String([string]$req.data))
         $ver=[Security.Cryptography.Pkcs.SignedCms]::new($content,$true)
         $ver.Decode([Convert]::FromBase64String([string]$req.cms))
+        $sigWatch=[Diagnostics.Stopwatch]::StartNew()
         $ver.CheckSignature($true)
+        $sigWatch.Stop()
         if($ver.SignerInfos.Count -lt 1){throw 'No signer'}
         $items=@(foreach($entry in $ver.SignerInfos){
             $c=$entry.Certificate
@@ -67,12 +69,14 @@ try {
         $stage='trust'
         $trusted=$true
         $trustCode=$null
+        $trustWatch=[Diagnostics.Stopwatch]::StartNew()
         try{$ver.CheckSignature($false)}catch{
             $trusted=$false;$ex=$_.Exception
             while($ex.InnerException){$ex=$ex.InnerException}
             $trustCode='{0:X8}' -f $ex.HResult
         }
-        [Console]::WriteLine((ConvertTo-Json -InputObject @{ok=$true;trusted=$trusted;items=$items;code=$trustCode} -Depth 4 -Compress))
+        $trustWatch.Stop()
+        [Console]::WriteLine((ConvertTo-Json -InputObject @{ok=$true;trusted=$trusted;items=$items;code=$trustCode;signature_ms=$sigWatch.ElapsedMilliseconds;trust_ms=$trustWatch.ElapsedMilliseconds} -Depth 4 -Compress))
         return 0
     }
 

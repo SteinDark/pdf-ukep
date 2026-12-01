@@ -1,6 +1,7 @@
 import base64, json, os, queue, subprocess, sys, threading, webbrowser
 import updates
 from contextlib import contextmanager
+from time import perf_counter
 import ui_theme
 from update_public_key import PUBLIC
 from pathlib import Path
@@ -149,13 +150,31 @@ def cades_worker(verb,thumb,payload=None):
     if not result.startswith('CMS|'): raise RuntimeError('КриптоПро не вернул подпись.')
     return normalize_sig(base64.b64decode(result[4:],validate=True))
 
-def sign_with(thumb,data):
-    cms=cades_worker('sign',thumb,data)
-    check=provider('verify',data=b64(data),cms=b64(cms))
-    if (not check['trusted'] or len(check['items'])!=1
-            or check['items'][0]['thumb'].upper()!=thumb.upper()):
-        raise RuntimeError('Созданная подпись не прошла проверку доверия или подписанта.')
-    return cms
+def _timing_line(report,stage,started,ok,details=''):
+    if report is not None:
+        report(f"DIAG {stage}={round((perf_counter()-started)*1000)} ms ({'ok' if ok else 'error'}){details}")
+
+
+def sign_with(thumb,data,*,report=None):
+    started=perf_counter(); ok=False
+    try:
+        cms=cades_worker('sign',thumb,data)
+        ok=True
+    finally:
+        _timing_line(report,'sign',started,ok)
+    started=perf_counter(); ok=False; details=''
+    try:
+        check=provider('verify',data=b64(data),cms=b64(cms))
+        if all(type(check.get(k)) is int for k in ('signature_ms','trust_ms')):
+            details=f"; integrity={check['signature_ms']} ms; trust={check['trust_ms']} ms"
+        if (not check['trusted'] or len(check['items'])!=1
+                or check['items'][0]['thumb'].upper()!=thumb.upper()):
+            raise RuntimeError('Созданная подпись не прошла проверку доверия или подписанта.')
+        ok=True
+        return cms
+    finally:
+        _timing_line(report,'verify',started,ok,details)
+
 
 def match_companion(data,signature):
     try:
@@ -521,10 +540,12 @@ class Window:
         preview_choice=[]
         def work():
             held=[]; ok=0; errors=0
-            for item in files:
+            for index,item in enumerate(files,1):
                 if self.stop.is_set():break
                 src=item.source
                 label=str(Path(*item.parents,src.name))
+                self.events.put(('log','sign',f'DIAG file={index}'))
+                started=perf_counter()
                 try:
                     companions=resolve_companions(item,match_companion)
                     output_dir=ensure_branch(out,item.parents)
@@ -550,9 +571,10 @@ class Window:
                         except Exception as ex:
                             self.events.put(('log','sign',label+': плашка не создана: '+str(ex)))
                             return None,None
-                    folder=sign_into_folder(src,output_dir,mode,lambda data:sign_with(cert['thumb'],data),
+                    folder=sign_into_folder(src,output_dir,mode,lambda data:sign_with(cert['thumb'],data,report=lambda line:self.events.put(('log','sign',line))),
                                             folder_name=item.folder,companions=companions,
                                             stamp=stamp_for if want_stamp else None,signer_name=cert['subject'])
+                    _timing_line(lambda line:self.events.put(('log','sign',line)),'total',started,True)
                     self.events.put(('log','sign',label+' → '+str(folder.relative_to(out))+(f' | прежних подписей: {len(companions)}' if companions else '')));ok+=1
                 except SigningRestricted:
                     try:
@@ -646,6 +668,12 @@ def main():
             root=tk.Tk();root.withdraw();Window(root,update_enabled=False);root.update_idletasks();root.destroy()
             target.write_text('GUI_CADES_OK',encoding='utf-8')
         except Exception as ex: target.write_text('FAILED: '+str(ex),encoding='utf-8')
+        return
+    if getattr(sys,'frozen',False) and Path(sys.executable).name.casefold()=='pdf-ukep-diagnostics.exe':
+        root=tk.Tk()
+        Window(root,update_enabled=False)
+        root.title('PDF-UKep 0.17 | Signing timing diagnostic')
+        root.mainloop()
         return
     if (getattr(sys,'frozen',False) and len(sys.argv)==1
             and updates.run_cached_if_available(Path(sys.executable).resolve(),PUBLIC)):
