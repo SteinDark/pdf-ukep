@@ -1,4 +1,6 @@
 import base64, json, os, queue, subprocess, sys, threading
+import updates
+from update_public_key import PUBLIC
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -150,12 +152,26 @@ def choose_documents(parent,files):
 
 
 class Window:
-    def __init__(self,root):
-        self.root=root; self.events=queue.Queue();self.stop=threading.Event()
+    def __init__(self,root,update_enabled=None):
+        self.root=root;
+        self.update_enabled=getattr(sys,'frozen',False) if update_enabled is None else update_enabled
+        self.update_gate=self.update_enabled
+        self.update_running=False
+        self.update_installing=False
+        self.pending_update=None
+        self.initial_refresh_pending=True
+        self.events=queue.Queue();self.stop=threading.Event()
         self.busy=False; self.certs=[]; self.loggers={}
-        root.title('Подпись PDF • УКЭП');root.geometry('820x520');root.minsize(700,470)
+        root.title(f'Подпись PDF • УКЭП {updates.VERSION}');root.geometry('820x520');root.minsize(700,470)
         root.protocol('WM_DELETE_WINDOW',self.close)
         self.inp=tk.StringVar();self.out=tk.StringVar();self.mode=tk.StringVar(value='Встроенная в PDF');self.stamp=tk.BooleanVar(value=False);self.auto_clear_sign=tk.BooleanVar(value=True)
+        if self.update_enabled:
+            update_bar=ttk.Frame(root,padding=(16,0,16,8))
+            update_bar.pack(side='bottom',fill='x')
+            self.update_button=ttk.Button(update_bar,text='Проверить обновления',command=self.update_click)
+            self.update_button.pack(side='right')
+            self.update_status=tk.StringVar(value='Проверка обновлений…')
+            ttk.Label(update_bar,textvariable=self.update_status).pack(side='left')
         book=ttk.Notebook(root,padding=8);book.pack(fill='both',expand=True)
         sign=ttk.Frame(book,padding=9);ver=ttk.Frame(book,padding=9)
         book.add(sign,text='Подписание');book.add(ver,text='Проверка')
@@ -188,7 +204,11 @@ class Window:
         ttk.Button(line,text='Очистить SIG',command=lambda:self.vsig.set('')).pack(side='left',padx=8)
         self.logs(ver,'verify')
         root.after(100,self.pump)
-        root.after(200,self.refresh)
+        self.sync_actions()
+        if self.update_enabled:
+            root.after(0,self.check_updates)
+        else:
+            root.after(200,self.refresh)
 
     def row(self,p,label,var,action):
         f=ttk.Frame(p);f.pack(fill='x',pady=3)
@@ -218,13 +238,75 @@ class Window:
     def file(self,v,types):
         p=filedialog.askopenfilename(filetypes=types)
         if p:v.set(p)
+    def sync_actions(self):
+        for widget in (self.start,self.verify_button):
+            widget.configure(state='disabled' if self.busy or self.update_gate else 'normal')
+        if self.update_enabled:
+            self.update_button.configure(state='disabled' if self.busy or self.update_running else 'normal')
+
+    def check_updates(self):
+        if self.busy or self.update_running:return
+        self.update_running=True
+        self.update_gate=True
+        self.update_status.set('Проверка обновлений…')
+        self.sync_actions()
+        cache=Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'PDF-UKep' / 'known-update.json'
+
+        def run():
+            try:
+                record=updates.check(updates.VERSION,cache,PUBLIC)
+            except Exception:
+                record=self.pending_update
+            self.events.put(('update_check',record))
+        threading.Thread(target=run,daemon=True).start()
+
+    def show_update_result(self,record):
+        if record is None:
+            record=self.pending_update
+        self.pending_update=record
+        self.update_running=False
+        self.update_gate=record is not None
+        if record is None:
+            self.update_status.set('Нет подтверждённого обновления.')
+            self.update_button.configure(text='Проверить обновления')
+            if self.initial_refresh_pending:
+                self.initial_refresh_pending=False
+                self.root.after(0,self.refresh)
+        else:
+            self.update_status.set(f'Обновление до {record.version} обязательно.')
+            self.update_button.configure(text='Обновить и открыть')
+        self.sync_actions()
+
+    def update_click(self):
+        if self.busy or self.update_running:return
+        record=self.pending_update
+        if record is None:
+            self.check_updates()
+            return
+        self.update_running=self.update_installing=True
+        self.update_status.set('Загрузка и проверка новой версии…')
+        self.sync_actions()
+
+        def run():
+            try:
+                target=updates.stage(record,Path(sys.executable).resolve())
+                updates.start_verified(record,target)
+            except PermissionError:
+                self.events.put(('update_error','Нет доступа на запись в папку программы. Скачайте новую версию с GitHub и распакуйте её в доступную папку.'))
+            except Exception as ex:
+                self.events.put(('update_error',str(ex) if isinstance(ex,(ValueError,RuntimeError,FileExistsError)) else
+                                 'Не удалось загрузить или запустить обновление. Проверьте доступ к GitHub и повторите попытку.'))
+            else:
+                self.events.put(('update_restarted',))
+        threading.Thread(target=run,daemon=True).start()
+
     def active(self,yes):
         self.busy=yes
-        for widget in (self.start,self.verify_button):widget.configure(state='disabled' if yes else 'normal')
+        self.sync_actions()
         self.cancel.configure(state='normal' if yes else 'disabled')
         if not yes:self.status.set('Готово')
     def worker(self,fn,key):
-        if self.busy:return
+        if self.busy or self.update_gate:return
         self.stop.clear();self.active(True)
         def run():
             try: fn()
@@ -232,13 +314,14 @@ class Window:
             finally:self.events.put(('idle',))
         threading.Thread(target=run,daemon=True).start()
     def refresh(self):
-        if self.busy:return
+        if self.busy or self.update_gate:return
         self.status.set('Читаю хранилище сертификатов…')
         def load():
             provider('probe')
             self.events.put(('certs',provider('list')['items']))
         self.worker(load,'sign')
     def close(self):
+        if self.update_installing:return
         if self.busy:
             messagebox.showinfo('Идёт проверка','Дождитесь текущего файла или отмените ввод PIN в окне КриптоПро.')
         else:self.root.destroy()
@@ -248,6 +331,16 @@ class Window:
                 ev=self.events.get_nowait();k,*a=ev
                 if k=='log':self.log(*a)
                 if k=='idle':self.active(False)
+                if k=='update_check':self.show_update_result(a[0])
+                if k=='update_error':
+                    self.update_running=self.update_installing=False
+                    self.update_status.set('Обновление обязательно. Не удалось установить.')
+                    self.sync_actions()
+                    messagebox.showerror('Обновление',a[0],parent=self.root)
+                if k=='update_restarted':
+                    self.update_running=self.update_installing=False
+                    self.root.destroy()
+                    return
                 if k=='certs':
                     self.certs=a[0]; self.combo['values']=[c['subject']+' | '+c['issuer']+' | до '+c['until']+' | '+c['thumb'][-8:] for c in self.certs]
                     self.combo.set('')
@@ -264,7 +357,7 @@ class Window:
         except queue.Empty:pass
         self.root.after(100,self.pump)
     def begin_sign(self):
-        if self.busy:return
+        if self.busy or self.update_gate:return
         if not self.inp.get() or not self.out.get() or self.combo.current()<0:
             messagebox.showwarning('Не всё выбрано','Выберите обе папки и сертификат.');return
         inp=Path(self.inp.get());out=Path(self.out.get());cert=self.certs[self.combo.current()]
@@ -277,7 +370,7 @@ class Window:
                 self.events.put(('planned',files,hold_name,base,cert,mode))
         self.worker(scan,'sign')
     def confirm_batch(self,files,hold_name,out,cert,mode):
-        if self.busy:return
+        if self.busy or self.update_gate:return
         if not files:messagebox.showinfo('Нет PDF','В выбранной папке и её подпапках нет PDF.');return
         files=choose_documents(self.root,files)
         if not files:return
@@ -336,7 +429,7 @@ class Window:
         self.worker(work,'sign')
 
     def offer_replacements(self,held,out,cert):
-        if self.busy:return
+        if self.busy or self.update_gate:return
         choice=messagebox.askyesno('Требуют решения',
             f'Отложено: {len(held)} PDF. Подписанные оригиналы сохранены.\n\n'
             'Да: создать отдельные копии, удалить из них прежние подписи и поставить только выбранную УКЭП.\n'
@@ -351,7 +444,7 @@ class Window:
                 except Exception as ex:self.events.put(('log','sign',label+': '+str(ex)))
         self.worker(work,'sign')
     def begin_verify(self):
-        if self.busy:return
+        if self.busy or self.update_gate:return
         if not self.vpdf.get():messagebox.showwarning('Проверка','Выберите PDF.');return
         pdf=Path(self.vpdf.get());sig=self.vsig.get()
         def work():
@@ -376,6 +469,17 @@ class Window:
         self.worker(work,'verify')
 
 def main():
+    if len(sys.argv)==3 and sys.argv[1]=='--update-self-check':
+        target=Path(sys.argv[2])
+        root=tk.Tk()
+        try:
+            root.withdraw()
+            Window(root,update_enabled=False)
+            root.update_idletasks()
+        finally:
+            root.destroy()
+        target.write_text(updates.VERSION,encoding='utf-8')
+        return
     if len(sys.argv)==3 and sys.argv[1]=='--self-check':
         target=Path(sys.argv[2])
         try:
@@ -384,7 +488,7 @@ def main():
             sample=stamp_pages([SignerLabel('Иванов Иван Иванович','current')],0,preview=True)
             if 'Иванов Иван Иванович' not in reader(sample).pages[0].extract_text():
                 raise RuntimeError('Self-check: missing stamp output')
-            root=tk.Tk();root.withdraw();Window(root);root.update_idletasks();root.destroy()
+            root=tk.Tk();root.withdraw();Window(root,update_enabled=False);root.update_idletasks();root.destroy()
             target.write_text('GUI_CADES_OK',encoding='utf-8')
         except Exception as ex: target.write_text('FAILED: '+str(ex),encoding='utf-8')
         return

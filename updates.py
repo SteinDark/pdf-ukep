@@ -1,0 +1,199 @@
+"""Authenticated, user-level updater for the portable Windows build."""
+import base64
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.error import URLError
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+VERSION = "0.7"
+REPO = "SteinDark/pdf-ukep"
+LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
+RELEASES = f"https://github.com/{REPO}/releases/download"
+MANIFEST = "update-v1.json"
+MAX_EXE = 64 * 1024 * 1024
+MAX_RECORD = 4096
+DOMAIN = b"pdf-ukep/windows-x64/update-v1\x00"
+HOSTS = {"api.github.com", "github.com", "release-assets.githubusercontent.com",
+         "objects.githubusercontent.com"}
+FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def version_key(value):
+    if not isinstance(value, str) or not re.fullmatch(r"(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})", value):
+        raise ValueError("Invalid release version")
+    return tuple(map(int, value.split(".")))
+
+
+def asset_name(version):
+    version_key(version)
+    return f"PDF-UKep-{version}.exe"
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def make_envelope(key, version, exe):
+    version_key(version)
+    if not 0 < len(exe) <= MAX_EXE:
+        raise ValueError("Invalid executable size")
+    payload = canonical({"version": version, "size": len(exe), "sha256": hashlib.sha256(exe).hexdigest()})
+    return canonical({"payload": base64.b64encode(payload).decode("ascii"),
+                      "signature": base64.b64encode(key.sign(DOMAIN + payload)).decode("ascii")})
+
+
+@dataclass(frozen=True)
+class Manifest:
+    version: str
+    size: int
+    sha256: str
+
+    def matches(self, content):
+        return len(content) == self.size and hashlib.sha256(content).hexdigest() == self.sha256
+
+
+def verify(blob, public):
+    try:
+        if len(blob) > MAX_RECORD:
+            raise ValueError()
+        signed = json.loads(blob)
+        if set(signed) != {"payload", "signature"} or canonical(signed) != blob:
+            raise ValueError()
+        payload = base64.b64decode(signed["payload"], validate=True)
+        sig = base64.b64decode(signed["signature"], validate=True)
+        Ed25519PublicKey.from_public_bytes(public).verify(sig, DOMAIN + payload)
+        fields = json.loads(payload)
+        if (set(fields) != {"version", "size", "sha256"} or canonical(fields) != payload
+                or type(fields["size"]) is not int or not 0 < fields["size"] <= MAX_EXE
+                or not re.fullmatch(r"[0-9a-f]{64}", fields["sha256"])):
+            raise ValueError()
+        version_key(fields["version"])
+        return Manifest(**fields)
+    except (InvalidSignature, ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+        raise ValueError("Подлинность сведений об обновлении не подтверждена.") from None
+
+
+def allowed(url):
+    u = urlsplit(url)
+    return (u.scheme == "https" and u.hostname in HOSTS and u.port in (None, 443)
+            and u.username is None and u.password is None)
+
+
+class GitHubRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not allowed(newurl):
+            raise URLError("Unexpected update redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch(url, limit):
+    if not allowed(url):
+        raise URLError("Unexpected update origin")
+    deadline = time.monotonic() + (90 if limit > 262144 else 8)
+    req = Request(url, headers={"User-Agent": f"PDF-UKep/{VERSION}", "Accept": "*/*"})
+    result = bytearray()
+    with build_opener(GitHubRedirect()).open(req, timeout=4) as response:
+        while True:
+            chunk = response.read1(min(65536, limit - len(result) + 1))
+            if time.monotonic() > deadline or len(result) + len(chunk) > limit:
+                raise OSError("Ограничение размера или времени загрузки превышено.")
+            if not chunk:
+                return bytes(result)
+            result.extend(chunk)
+
+
+def read_limited(path, limit):
+    with path.open("rb") as stream:
+        return stream.read(limit + 1)
+
+
+def remember(path, blob):
+    temp = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temp = Path(stream.name)
+            stream.write(blob)
+        os.replace(temp, path)
+    except OSError:
+        pass
+    finally:
+        if temp:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def check(current, cache, public, download=fetch):
+    best = None
+    try:
+        best = verify(read_limited(cache, MAX_RECORD), public)
+    except (OSError, ValueError):
+        pass
+    try:
+        release = json.loads(download(LATEST, 262144))
+        if release.get("draft") is False and release.get("prerelease") is False:
+            tag = release["tag_name"]
+            if not isinstance(tag, str) or not tag.startswith("v"):
+                raise ValueError()
+            version = tag[1:]
+            if version_key(version) > max(version_key(current), version_key(best.version) if best else (0, 0)):
+                blob = download(f"{RELEASES}/{tag}/{MANIFEST}", MAX_RECORD)
+                found = verify(blob, public)
+                if found.version == version:
+                    best = found
+                    remember(cache, blob)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        pass
+    return best if best and version_key(best.version) > version_key(current) else None
+
+
+def stage(record, previous, download=fetch):
+    target = previous.parent / asset_name(record.version)
+    if target.exists() or target.is_symlink():
+        if target.is_symlink() or not record.matches(read_limited(target, record.size)):
+            raise FileExistsError("Рядом уже есть файл с таким именем, но он не совпадает с релизом.")
+        return target
+    data = download(f"{RELEASES}/v{record.version}/{target.name}", record.size)
+    if not record.matches(data):
+        raise ValueError("Загруженный файл не совпадает с подписанным релизом.")
+    with tempfile.TemporaryDirectory(prefix=".pdf-ukep-", dir=previous.parent) as folder:
+        temp = Path(folder) / target.name
+        with temp.open("xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name == "nt":
+            os.rename(temp, target)  # Windows rename fails rather than replacing an existing file.
+        else:
+            os.link(temp, target)
+    return target
+
+
+def start_verified(record, target):
+    if target.is_symlink() or not record.matches(read_limited(target, record.size)):
+        raise ValueError("Файл обновления изменился после загрузки.")
+    # A fresh process must load its bundled modules and build its Tk window before handoff.
+    env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
+    with tempfile.TemporaryDirectory(prefix="pdf-ukep-check-") as folder:
+        receipt = Path(folder) / "ready.txt"
+        trial = subprocess.run([str(target), "--update-self-check", str(receipt)],
+                               cwd=target.parent, env=env, creationflags=FLAGS, timeout=30)
+        if (trial.returncode or not receipt.is_file()
+                or receipt.read_text(encoding="utf-8") != record.version):
+            raise RuntimeError("Новая версия не прошла проверку запуска. Прежний файл сохранён.")
+    if target.is_symlink() or not record.matches(read_limited(target, record.size)):
+        raise ValueError("Файл обновления изменился после проверки.")
+    return subprocess.Popen([str(target)], cwd=target.parent, env=env, creationflags=FLAGS)

@@ -1,7 +1,19 @@
-Сборка PDF-UKep 0.6 (Windows x64)
+Сборка PDF-UKep 0.7 (Windows x64)
 
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install pypdf==6.21.4 cryptography==50.0.2 pyinstaller==6.22.3 reportlab==4.4.9
 .\.venv\Scripts\python.exe -m unittest -v
 .\.venv\Scripts\python.exe -m PyInstaller PDF-UKep.spec.\.venv\Scripts\python.exe layout-smoke.py
 .\.venv\Scripts\python.exe gui-smoke.py
+
+Проверка интерфейса обновления:
+.\.venv\Scripts\python.exe update-gui-smoke.py
+
+Релизы подписываются отдельным ключом Ed25519 на машине выпуска.
+В репозитории только открытый ключ. Приватный ключ защищён Windows DPAPI
+текущего пользователя. Не заменяйте его при обычном выпуске. Если доступ
+к ключу утерян, пользователям потребуется вручную поставить новую доверенную сборку.
+Для Releases загрузите PDF-UKep-<версия>.exe, полученный через sign-release.ps1
+файл update-v1.json и пользовательский ZIP. Подписание проводится над точными
+байтами EXE. Номер встроенной версии, имя EXE и тег v<версия> должны совпасть.
+Сначала проверьте сборку и загрузите файлы в черновик, затем публикуйте.
