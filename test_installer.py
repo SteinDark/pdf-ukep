@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import updates
 
@@ -26,6 +27,17 @@ class SetupUpdateTests(unittest.TestCase):
             self.assertTrue(updates.is_installed(standard, base))
             self.assertFalse(updates.is_installed(base / "PDF-UKep.exe", base))
             self.assertFalse(updates.is_installed(standard.with_name("PDF-UKep-0.14.exe"), base))
+
+    def test_custom_registered_path_is_installed_but_other_copies_are_portable(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            folder = base / "Custom install"
+            shared = base / "Shared install"
+            with patch.object(updates, "registered_installs",
+                              return_value=((folder, "/CURRENTUSER"), (shared, "/ALLUSERS"))):
+                self.assertEqual(updates.install_mode(folder / "PDF-UKep.exe", base), "/CURRENTUSER")
+                self.assertEqual(updates.install_mode(shared / "PDF-UKep.exe", base), "/ALLUSERS")
+                self.assertFalse(updates.is_installed(base / "Portable" / "PDF-UKep.exe", base))
 
     def test_only_request_installer_with_matching_signed_version_and_bytes(self):
         blob = updates.make_envelope(self.key, "0.15", b"installer", setup=True)

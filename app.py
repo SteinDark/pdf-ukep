@@ -324,8 +324,9 @@ class Window:
         def run():
             try:
                 previous=Path(sys.executable).resolve()
-                if updates.is_installed(previous):
-                    updates.start_installer(record.version,PUBLIC)
+                mode=updates.install_mode(previous)
+                if mode:
+                    updates.start_installer(record.version,PUBLIC,previous,mode)
                 else:
                     target=updates.stage(record,previous)
                     cleanup=updates.cleanup_arguments(previous,PUBLIC)

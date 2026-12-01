@@ -18,7 +18,7 @@ from urllib.error import URLError
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-VERSION = "0.14"
+VERSION = "0.15"
 REPO = "SteinDark/pdf-ukep"
 LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES = f"https://github.com/{REPO}/releases/download"
@@ -169,12 +169,42 @@ def check(current, cache, public, download=fetch):
     return best if best and version_key(best.version) > version_key(current) else None
 
 
-def is_installed(exe, localappdata=None):
+UNINSTALL_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\SteinDark.PDF-UKep_is1"
+
+
+def registered_installs(subkey=UNINSTALL_SUBKEY):
+    if os.name != "nt":
+        return ()
+    import winreg
+    found = []
+    for hive, mode in ((winreg.HKEY_CURRENT_USER, "/CURRENTUSER"),
+                       (winreg.HKEY_LOCAL_MACHINE, "/ALLUSERS")):
+        try:
+            with winreg.OpenKey(hive, subkey, 0,
+                               winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+                location, kind = winreg.QueryValueEx(key, "InstallLocation")
+            if kind == winreg.REG_EXPAND_SZ:
+                location = os.path.expandvars(location)
+            if kind in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) and location and Path(location).is_absolute():
+                found.append((Path(location), mode))
+        except OSError:
+            pass
+    return tuple(found)
+
+
+def install_mode(exe, localappdata=None):
+    for directory, mode in registered_installs():
+        if exe.resolve() == (directory / "PDF-UKep.exe").resolve():
+            return mode
+    # Bridge for 0.14 packages even if registry location cannot be read.
     base = localappdata or os.environ.get("LOCALAPPDATA")
-    if not base:
-        return False
-    expected = Path(base) / "Programs" / "PDF-UKep" / "PDF-UKep.exe"
-    return exe.resolve() == expected.resolve()
+    if base and exe.resolve() == (Path(base) / "Programs" / "PDF-UKep" / "PDF-UKep.exe").resolve():
+        return "/CURRENTUSER"
+    return None
+
+
+def is_installed(exe, localappdata=None):
+    return install_mode(exe, localappdata) is not None
 
 
 def stage_installer(version, folder, public, download=fetch):
@@ -194,7 +224,7 @@ def stage_installer(version, folder, public, download=fetch):
     return target
 
 
-def start_installer(version, public):
+def start_installer(version, public, current, mode):
     # Use a fresh private temp directory. Keep it until Setup completes;
     # Inno needs its executable while the wizard is open.
     folder = Path(tempfile.mkdtemp(prefix="pdf-ukep-setup-"))
@@ -204,7 +234,7 @@ def start_installer(version, public):
             import ctypes
             ctypes.windll.kernel32.SetDllDirectoryW(None)
         env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI_")}
-        return subprocess.Popen([str(target), "/CURRENTUSER", "/NORESTART"],
+        return subprocess.Popen([str(target), mode, "/NORESTART", f"/DIR={current.parent}"],
                                 cwd=folder, env=env)
     except Exception:
         (folder / setup_name(version)).unlink(missing_ok=True)

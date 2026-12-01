@@ -14,12 +14,14 @@
   #define DesktopFolder "{localappdata}\PDF-UKep-QA-5db80537\Desktop"
   #define StartFolder "{localappdata}\PDF-UKep-QA-5db80537\Start"
   #define DisplayName "PDF-УКЭП (QA)"
+  #define InstallPrivilege "lowest"
 #else
   #define ProgramId "SteinDark.PDF-UKep"
-  #define InstallFolder "{localappdata}\Programs\PDF-UKep"
-  #define DesktopFolder "{userdesktop}"
-  #define StartFolder "{userprograms}"
+  #define InstallFolder "{autopf}\PDF-UKep"
+  #define DesktopFolder "{autodesktop}"
+  #define StartFolder "{autoprograms}"
   #define DisplayName "PDF-УКЭП"
+  #define InstallPrivilege "admin"
 #endif
 
 [Setup]
@@ -30,10 +32,15 @@ AppPublisher=SteinDark
 AppPublisherURL=https://github.com/SteinDark/pdf-ukep
 AppUpdatesURL=https://github.com/SteinDark/pdf-ukep/releases
 DefaultDirName={#InstallFolder}
-DisableDirPage=yes
-UsePreviousAppDir=no
+DisableDirPage=auto
+UsePreviousAppDir=yes
+AlwaysShowDirOnReadyPage=yes
 DisableProgramGroupPage=yes
-PrivilegesRequired=lowest
+PrivilegesRequired={#InstallPrivilege}
+#ifndef QA
+PrivilegesRequiredOverridesAllowed=dialog commandline
+UsePreviousPrivileges=yes
+#endif
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
