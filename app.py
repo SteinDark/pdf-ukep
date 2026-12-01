@@ -1,0 +1,393 @@
+import base64, json, os, queue, subprocess, sys, threading
+from pathlib import Path
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from batchfolders import plan_batch,ensure_branch,resolve_companions
+from stamp_info import SignerLabel,clean_name,collect_previous
+from stamp_pdf import stamp_pages,visible_copy
+from pdfsign import (LIMIT,bounded_read,hold_copy,inspection,normalize_sig,
+                     sign_into_folder,sign_replacement,SigningRestricted)
+
+def provider(operation, **args):
+    script=Path(__file__).with_name('provider.ps1').read_text(encoding='utf-8-sig')
+    ps=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
+    encoded=base64.b64encode(script.encode('utf-16le')).decode()
+    cmd=[str(ps),'-NoProfile','-NoLogo','-STA','-EncodedCommand',encoded]
+    # Prevent a freezer's DLL directory from leaking into Windows PowerShell.
+    if getattr(sys,'frozen',False):
+        import ctypes
+        ctypes.windll.kernel32.SetDllDirectoryW(None)
+    try:
+        run=subprocess.run(cmd,input=json.dumps({'operation':operation,**args}).encode(),
+                           capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW,
+                           timeout=600,check=False)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError('КриптоПро не ответил за 10 минут.') from None
+    try: result=json.loads(run.stdout.decode('utf-8-sig').strip())
+    except (UnicodeError,ValueError): raise RuntimeError('КриптоПро не вернул результат. Проверьте установку CSP и CAdES.') from None
+    if run.returncode or not result.get('ok'):
+        stage={'context':'подключение к КриптоПро','certificate':'выбор сертификата','sign':'подписание',
+               'verify':'контроль созданной подписи','signature':'криптографическая проверка','trust':'проверка сертификата'}
+        code=result.get('code','')
+        raise RuntimeError(f"{stage.get(result.get('stage'),'КриптоПро')}: ошибка {code}.")
+    return result
+
+def b64(data): return base64.b64encode(data).decode('ascii')
+def cades_worker(verb,thumb,payload=None):
+    script=Path(__file__).with_name('signer.vbs')
+    engine=Path(os.environ['SystemRoot'])/'System32/cscript.exe'
+    cmd=[str(engine),'//nologo','//B',str(script)]
+    lines=[verb,thumb]
+    if payload is not None: lines.append(b64(payload))
+    try:
+        run=subprocess.run(cmd,input=('\r\n'.join(lines)+'\r\n').encode('ascii'),
+                           capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW,
+                           timeout=600,check=False)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError('КриптоПро не ответил за 10 минут.') from None
+    result=run.stdout.decode('ascii',errors='replace').strip()
+    if run.returncode or result.startswith('ERROR|'):
+        fields=result.split('|')
+        if len(fields)==3 and fields[0]=='ERROR':
+            stage={'create_store':'загрузка КриптоПро','open_store':'открытие хранилища',
+                   'find_certificate':'поиск сертификата','select_certificate':'выбор сертификата',
+                   'sign':'подписание'}
+            raise RuntimeError(f"{stage.get(fields[1],'КриптоПро')}: ошибка {fields[2]}.")
+        raise RuntimeError('Не удалось запустить компонент подписи КриптоПро.')
+    if verb=='probe' and result=='PROBE_OK': return
+    if not result.startswith('CMS|'): raise RuntimeError('КриптоПро не вернул подпись.')
+    return normalize_sig(base64.b64decode(result[4:],validate=True))
+
+def sign_with(thumb,data):
+    cms=cades_worker('sign',thumb,data)
+    check=provider('verify',data=b64(data),cms=b64(cms))
+    if (not check['trusted'] or len(check['items'])!=1
+            or check['items'][0]['thumb'].upper()!=thumb.upper()):
+        raise RuntimeError('Созданная подпись не прошла проверку доверия или подписанта.')
+    return cms
+
+def match_companion(data,signature):
+    try:
+        return provider('match',data=b64(data),cms=b64(normalize_sig(signature)))['matched']
+    except (ValueError,RuntimeError):
+        return False
+
+def verification(payload,cms):
+    result=provider('verify',data=b64(payload),cms=b64(cms))
+    signers='; '.join(c['subject'] for c in result['items'])
+    return ('Подпись и сертификат проверены' if result['trusted'] else
+            f"Подпись совпадает, доверие к сертификату не подтверждено ({result.get('code','')})"),signers
+
+def choose_documents(parent,files):
+    dialog=tk.Toplevel(parent)
+    dialog.title('Какие PDF подписать')
+    dialog.transient(parent);dialog.geometry('720x400');dialog.minsize(540,320)
+    frame=ttk.Frame(dialog,padding=10);frame.pack(fill='both',expand=True)
+    ttk.Label(frame,text='Выберите документы',font=('Segoe UI',12,'bold')).pack(anchor='w')
+    ttk.Label(frame,text='Щёлкните по строке, чтобы отметить или снять выбор.').pack(anchor='w',pady=(3,8))
+    bar=ttk.Frame(frame);bar.pack(side='bottom',fill='x',pady=(6,0))
+    body=ttk.Frame(frame);body.pack(fill='both',expand=True)
+    style=ttk.Style(dialog)
+    style.configure('PdfBatch.Treeview',rowheight=max(26, int(14 * float(dialog.tk.call('tk','scaling')))),font=('Segoe UI',10))
+    listing=ttk.Treeview(body,columns=('file',),show='tree headings',selectmode='browse',style='PdfBatch.Treeview')
+    listing.heading('#0',text='Выбор');listing.column('#0',width=70,minwidth=65,stretch=False,anchor='center')
+    listing.heading('file',text='Путь относительно исходной папки');listing.column('file',width=620)
+    def icon(selected):
+        pic=tk.PhotoImage(master=dialog,width=16,height=16)
+        pic.put('#536983',to=(0,0,16,16))
+        pic.put('#236BC4' if selected else '#F9FCFF',to=(1,1,15,15))
+        if selected:
+            for x,y in [(3,7),(4,8),(5,9),(6,10),(7,9),(8,8),(9,7),(10,6),(11,5)]:
+                pic.put('#FFFFFF',to=(x,y,x+2,y+2))
+        return pic
+    checked,unchecked=icon(True),icon(False)
+    sy=ttk.Scrollbar(body,command=listing.yview);sy.pack(side='right',fill='y')
+    listing.configure(yscrollcommand=sy.set)
+    listing.pack(side='left',fill='both',expand=True)
+    marks=set(range(len(files)))
+    for i,item in enumerate(files):
+        label=str(Path(*item.parents,item.source.name))
+        listing.insert('','end',iid=str(i),image=checked,values=(label,))
+    result=[];count=tk.StringVar()
+    def repaint():
+        count.set(f'Выбрано: {len(marks)} из {len(files)}')
+        accept.configure(state='normal' if marks else 'disabled')
+    def change(i):
+        if not i:return
+        index=int(i)
+        if index in marks:marks.remove(index)
+        else:marks.add(index)
+        listing.item(i,image=checked if index in marks else unchecked)
+        repaint()
+    def mouse(ev):
+        i=listing.identify_row(ev.y)
+        if i:
+            listing.focus(i);listing.focus_set();change(i)
+            return 'break'
+    def space(ev):
+        change(listing.focus())
+        return 'break'
+    listing.bind('<Button-1>',mouse);listing.bind('<space>',space)
+    def all_marks(yes):
+        marks.clear()
+        if yes:marks.update(range(len(files)))
+        for i in range(len(files)):listing.item(str(i),image=checked if yes else unchecked)
+        repaint()
+    def done():
+        result.extend(files[i] for i in sorted(marks))
+        dialog.destroy()
+    ttk.Button(bar,text='Отметить все',command=lambda:all_marks(True)).pack(side='left')
+    ttk.Button(bar,text='Снять все',command=lambda:all_marks(False)).pack(side='left',padx=6)
+    ttk.Label(bar,textvariable=count).pack(side='left',padx=6)
+    accept=ttk.Button(bar,text='Продолжить',command=done);accept.pack(side='right')
+    ttk.Button(bar,text='Отмена',command=dialog.destroy).pack(side='right',padx=6)
+    repaint()
+    listing.focus('0');listing.focus_set()
+    dialog.bind('<Escape>',lambda e:dialog.destroy())
+    dialog.grab_set();parent.wait_window(dialog)
+    return result
+
+
+
+class Window:
+    def __init__(self,root):
+        self.root=root; self.events=queue.Queue();self.stop=threading.Event()
+        self.busy=False; self.certs=[]; self.loggers={}
+        root.title('Подпись PDF • УКЭП');root.geometry('820x520');root.minsize(700,470)
+        root.protocol('WM_DELETE_WINDOW',self.close)
+        self.inp=tk.StringVar();self.out=tk.StringVar();self.mode=tk.StringVar(value='Встроенная в PDF');self.stamp=tk.BooleanVar(value=False);self.auto_clear_sign=tk.BooleanVar(value=True)
+        book=ttk.Notebook(root,padding=8);book.pack(fill='both',expand=True)
+        sign=ttk.Frame(book,padding=9);ver=ttk.Frame(book,padding=9)
+        book.add(sign,text='Подписание');book.add(ver,text='Проверка')
+        ttk.Label(sign,text='Пакетное подписание',font=('Segoe UI',14,'bold')).pack(anchor='w',pady=(0,5))
+        self.row(sign,'Исходные PDF',self.inp,lambda:self.folder(self.inp))
+        self.row(sign,'Результаты',self.out,lambda:self.folder(self.out))
+        line=ttk.Frame(sign);line.pack(fill='x',pady=3)
+        ttk.Label(line,text='Формат',width=17).pack(side='left')
+        ttk.Combobox(line,textvariable=self.mode,state='readonly',width=34,
+                     values=('Встроенная в PDF','Отдельный SIG')).pack(side='left')
+        ttk.Checkbutton(line,text='Плашка с подписантами',variable=self.stamp).pack(side='left',padx=12)
+        line=ttk.Frame(sign);line.pack(fill='x',pady=3)
+        ttk.Label(line,text='Сертификат',width=17).pack(side='left')
+        self.combo=ttk.Combobox(line,state='readonly');self.combo.pack(side='left',fill='x',expand=True)
+        ttk.Button(line,text='Обновить',command=self.refresh).pack(side='left',padx=(8,0))
+        line=ttk.Frame(sign);line.pack(fill='x',pady=(5,4))
+        self.start=ttk.Button(line,text='Подписать папку',command=self.begin_sign);self.start.pack(side='left')
+        self.cancel=ttk.Button(line,text='Остановить после текущего',command=self.stop.set,state='disabled')
+        self.cancel.pack(side='left',padx=8)
+        self.status=tk.StringVar(value='Готово к выбору папок.')
+        ttk.Label(line,textvariable=self.status).pack(side='right')
+        self.logs(sign,'sign')
+        ttk.Label(ver,text='Проверка полученных документов',font=('Segoe UI',14,'bold')).pack(anchor='w',pady=(0,5))
+        self.vpdf=tk.StringVar(); self.vsig=tk.StringVar()
+        self.row(ver,'Документ PDF',self.vpdf,lambda:self.file(self.vpdf,[('PDF','*.pdf')]))
+        self.row(ver,'Отдельный SIG',self.vsig,lambda:self.file(self.vsig,[('Подпись','*.sig *.sgn *.p7s'),('Все файлы','*')]))
+        ttk.Label(ver,text='Для встроенной подписи оставьте поле SIG пустым.').pack(anchor='w',pady=5)
+        line=ttk.Frame(ver);line.pack(fill='x',pady=4)
+        self.verify_button=ttk.Button(line,text='Проверить',command=self.begin_verify);self.verify_button.pack(side='left')
+        ttk.Button(line,text='Очистить SIG',command=lambda:self.vsig.set('')).pack(side='left',padx=8)
+        self.logs(ver,'verify')
+        root.after(100,self.pump)
+        root.after(200,self.refresh)
+
+    def row(self,p,label,var,action):
+        f=ttk.Frame(p);f.pack(fill='x',pady=3)
+        ttk.Label(f,text=label,width=17).pack(side='left')
+        ttk.Entry(f,textvariable=var,state='readonly').pack(side='left',fill='x',expand=True)
+        ttk.Button(f,text='Выбрать…',command=action).pack(side='left',padx=(8,0))
+    def logs(self,p,key):
+        footer=ttk.Frame(p);footer.pack(side='bottom',fill='x',pady=(5,0))
+        if key=='sign':
+            ttk.Checkbutton(footer,text='Очищать при каждом подписании',variable=self.auto_clear_sign).pack(side='left')
+        ttk.Button(footer,text='Очистить лог',command=lambda:self.clear_log(key)).pack(side='right')
+        f=ttk.Frame(p);f.pack(fill='both',expand=True,pady=(6,0))
+        box=tk.Text(f,height=1,wrap='word',state='disabled',font=('Segoe UI',10),padx=8,pady=6)
+        sc=ttk.Scrollbar(f,command=box.yview);box.configure(yscrollcommand=sc.set)
+        sc.pack(side='right',fill='y');box.pack(side='left',fill='both',expand=True)
+        self.loggers[key]=box
+    def clear_log(self,key):
+        box=self.loggers[key]
+        box.configure(state='normal')
+        try:box.delete('1.0','end')
+        finally:box.configure(state='disabled')
+    def log(self,key,msg):
+        box=self.loggers[key];box.configure(state='normal');box.insert('end',msg+'\n');box.see('end');box.configure(state='disabled')
+    def folder(self,v):
+        p=filedialog.askdirectory(mustexist=True)
+        if p:v.set(p)
+    def file(self,v,types):
+        p=filedialog.askopenfilename(filetypes=types)
+        if p:v.set(p)
+    def active(self,yes):
+        self.busy=yes
+        for widget in (self.start,self.verify_button):widget.configure(state='disabled' if yes else 'normal')
+        self.cancel.configure(state='normal' if yes else 'disabled')
+        if not yes:self.status.set('Готово')
+    def worker(self,fn,key):
+        if self.busy:return
+        self.stop.clear();self.active(True)
+        def run():
+            try: fn()
+            except Exception as ex:self.events.put(('log',key,str(ex)))
+            finally:self.events.put(('idle',))
+        threading.Thread(target=run,daemon=True).start()
+    def refresh(self):
+        if self.busy:return
+        self.status.set('Читаю хранилище сертификатов…')
+        def load():
+            provider('probe')
+            self.events.put(('certs',provider('list')['items']))
+        self.worker(load,'sign')
+    def close(self):
+        if self.busy:
+            messagebox.showinfo('Идёт проверка','Дождитесь текущего файла или отмените ввод PIN в окне КриптоПро.')
+        else:self.root.destroy()
+    def pump(self):
+        try:
+            while True:
+                ev=self.events.get_nowait();k,*a=ev
+                if k=='log':self.log(*a)
+                if k=='idle':self.active(False)
+                if k=='certs':
+                    self.certs=a[0]; self.combo['values']=[c['subject']+' | '+c['issuer']+' | до '+c['until']+' | '+c['thumb'][-8:] for c in self.certs]
+                    self.combo.set('')
+                    if not self.certs:self.log('sign','В «Личных» Windows не найден действующий ГОСТ‑сертификат с закрытым ключом. Подключите Рутокен и проверьте регистрацию сертификата в КриптоПро.')
+                if k=='planned':self.root.after(100,self.confirm_batch,*a)
+                if k=='held':self.root.after(100,self.offer_replacements,*a)
+                if k=='preview_question':
+                    choice,ready=a
+                    try:
+                        choice.append(messagebox.askyesno('Ранее подписанный PDF',
+                            'Создать рядом отдельную копию с плашкой для ранее подписанных PDF в этой пачке? Исходники и прежние подписи не изменятся.',
+                            default='no',parent=self.root))
+                    finally:ready.set()
+        except queue.Empty:pass
+        self.root.after(100,self.pump)
+    def begin_sign(self):
+        if self.busy:return
+        if not self.inp.get() or not self.out.get() or self.combo.current()<0:
+            messagebox.showwarning('Не всё выбрано','Выберите обе папки и сертификат.');return
+        inp=Path(self.inp.get());out=Path(self.out.get());cert=self.certs[self.combo.current()]
+        mode='embedded' if self.mode.get()=='Встроенная в PDF' else 'detached'
+        self.status.set('Ищу PDF во вложенных папках…')
+        def scan():
+            base=out.resolve(strict=True)
+            files,hold_name=plan_batch(inp,base)
+            if not self.stop.is_set():
+                self.events.put(('planned',files,hold_name,base,cert,mode))
+        self.worker(scan,'sign')
+    def confirm_batch(self,files,hold_name,out,cert,mode):
+        if self.busy:return
+        if not files:messagebox.showinfo('Нет PDF','В выбранной папке и её подпапках нет PDF.');return
+        files=choose_documents(self.root,files)
+        if not files:return
+        description='Встроенная в PDF' if mode=='embedded' else 'Отдельный SIG'
+        if not messagebox.askokcancel('Подтвердить подписание',f"{len(files)} PDF, включая вложенные папки\nРежим: {description}\nСертификат: {cert['subject']}\nРезультаты: {out}\n\nНачать подписание?"):return
+        if self.auto_clear_sign.get():self.clear_log('sign')
+        self.status.set('Подписание…')
+        want_stamp=self.stamp.get()
+        preview_choice=[]
+        def work():
+            held=[]; ok=0; errors=0
+            for item in files:
+                if self.stop.is_set():break
+                src=item.source
+                label=str(Path(*item.parents,src.name))
+                try:
+                    companions=resolve_companions(item,match_companion)
+                    output_dir=ensure_branch(out,item.parents)
+                    def stamp_for(source_pdf,previous_sidecars):
+                        try:
+                            already=bool(previous_sidecars or inspection(source_pdf))
+                            if already and not preview_choice:
+                                ready=threading.Event()
+                                self.events.put(('preview_question',preview_choice,ready))
+                                while not ready.wait(0.1):
+                                    if self.stop.is_set():return None,None
+                            if already and not preview_choice[0]:return None,None
+                            def describe(data,cms):
+                                return provider('describe',data=b64(data),cms=b64(cms))['items']
+                            rows,failed=collect_previous(source_pdf,previous_sidecars,describe)
+                            current=clean_name(cert['subject'])
+                            if not current:raise ValueError('В выбранном сертификате не указано имя.')
+                            rows.append(SignerLabel(current,'current',cert['thumb'],cert['serial'],cert['valid_from'],cert['until']))
+                            if not already and mode=='embedded':
+                                return stamp_pages(rows,failed,preview=False),None
+                            pages=stamp_pages(rows,failed,preview=True)
+                            return None,visible_copy(source_pdf,pages)
+                        except Exception as ex:
+                            self.events.put(('log','sign',label+': плашка не создана: '+str(ex)))
+                            return None,None
+                    folder=sign_into_folder(src,output_dir,mode,lambda data:sign_with(cert['thumb'],data),
+                                            folder_name=item.folder,companions=companions,
+                                            stamp=stamp_for if want_stamp else None,signer_name=cert['subject'])
+                    self.events.put(('log','sign',label+' → '+str(folder.relative_to(out))+(f' | прежних подписей: {len(companions)}' if companions else '')));ok+=1
+                except SigningRestricted:
+                    try:
+                        saved=hold_copy(src,out,parents=item.parents,hold_name=hold_name,companions=companions)
+                        held.append((saved,output_dir,label))
+                        self.events.put(('log','sign',label+' → '+str(saved.relative_to(out))+' (отложен).'))
+                    except Exception as ex:
+                        errors+=1;self.events.put(('log','sign',label+': '+str(ex)))
+                except Exception as ex:
+                    errors+=1;self.events.put(('log','sign',label+': '+str(ex)))
+            self.events.put(('log','sign',f'Итог: подписано {ok}; отложено {len(held)}; ошибок {errors}.'+(' Остановлено.' if self.stop.is_set() else '')))
+            if held:self.events.put(('held',held,out,cert))
+        self.worker(work,'sign')
+
+    def offer_replacements(self,held,out,cert):
+        if self.busy:return
+        choice=messagebox.askyesno('Требуют решения',
+            f'Отложено: {len(held)} PDF. Подписанные оригиналы сохранены.\n\n'
+            'Да: создать отдельные копии, удалить из них прежние подписи и поставить только выбранную УКЭП.\n'
+            'Нет: оставить как есть.\n\nКопии не являются продолжением существующей цепочки подписей.',default='no')
+        if not choice:return
+        def work():
+            for src,output_dir,label in held:
+                if self.stop.is_set():break
+                try:
+                    folder=sign_replacement(src,output_dir,lambda data:sign_with(cert['thumb'],data))
+                    self.events.put(('log','sign',label+' → '+str(folder.relative_to(out))+' (только новая УКЭП).'))
+                except Exception as ex:self.events.put(('log','sign',label+': '+str(ex)))
+        self.worker(work,'sign')
+    def begin_verify(self):
+        if self.busy:return
+        if not self.vpdf.get():messagebox.showwarning('Проверка','Выберите PDF.');return
+        pdf=Path(self.vpdf.get());sig=self.vsig.get()
+        def work():
+            data=bounded_read(pdf,LIMIT+2*1024*1024)
+            self.events.put(('log','verify',pdf.name))
+            if sig:
+                if not data.startswith(b'%PDF-'):raise ValueError('Файл не является PDF.')
+                result,name=verification(data,normalize_sig(bounded_read(sig,2*1024*1024)))
+                self.events.put(('log','verify',result+' | '+name))
+                return
+            found=inspection(data)
+            if not found:self.events.put(('log','verify','Встроенная подпись не найдена.'))
+            for i,field in enumerate(found,1):
+                if self.stop.is_set():break
+                if field.error:
+                    self.events.put(('log','verify',f'#{i}: '+field.error));continue
+                try:
+                    result,name=verification(field.payload,field.cms)
+                    coverage='весь текущий PDF' if field.whole else 'только более ранняя редакция'
+                    self.events.put(('log','verify',f'#{i}: {result} | {coverage} | {name}'))
+                except Exception as ex:self.events.put(('log','verify',f'#{i}: '+str(ex)))
+        self.worker(work,'verify')
+
+def main():
+    if len(sys.argv)==3 and sys.argv[1]=='--self-check':
+        target=Path(sys.argv[2])
+        try:
+            provider('probe')
+            from pdfsign import reader
+            sample=stamp_pages([SignerLabel('Иванов Иван Иванович','current')],0,preview=True)
+            if 'Иванов Иван Иванович' not in reader(sample).pages[0].extract_text():
+                raise RuntimeError('Self-check: missing stamp output')
+            root=tk.Tk();root.withdraw();Window(root);root.update_idletasks();root.destroy()
+            target.write_text('GUI_CADES_OK',encoding='utf-8')
+        except Exception as ex: target.write_text('FAILED: '+str(ex),encoding='utf-8')
+        return
+    root=tk.Tk();Window(root);root.mainloop()
+
+if __name__=='__main__':main()

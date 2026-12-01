@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.exe
+*.zip
+*.sig
+*.sgn
+*.p7s
+*.pdf
+*.pfx
+*.p12
+*.pem
+*.key
+.env*
