@@ -1,5 +1,6 @@
 import base64, json, os, queue, subprocess, sys, threading
 import updates
+import ui_theme
 from update_public_key import PUBLIC
 from pathlib import Path
 import tkinter as tk
@@ -141,7 +142,7 @@ def choose_documents(parent,files):
     ttk.Button(bar,text='Отметить все',command=lambda:all_marks(True)).pack(side='left')
     ttk.Button(bar,text='Снять все',command=lambda:all_marks(False)).pack(side='left',padx=6)
     ttk.Label(bar,textvariable=count).pack(side='left',padx=6)
-    accept=ttk.Button(bar,text='Продолжить',command=done);accept.pack(side='right')
+    accept=ttk.Button(bar,text='Продолжить',command=done,style='Primary.TButton');accept.pack(side='right')
     ttk.Button(bar,text='Отмена',command=dialog.destroy).pack(side='right',padx=6)
     repaint()
     listing.focus('0');listing.focus_set()
@@ -163,24 +164,25 @@ class Window:
         self.events=queue.Queue();self.stop=threading.Event()
         self.busy=False; self.certs=[]; self.loggers={}
         root.title(f'Подпись PDF • УКЭП {updates.VERSION}');root.geometry('820x520');root.minsize(700,470)
+        ui_theme.configure(root)
         root.protocol('WM_DELETE_WINDOW',self.close)
         self.inp=tk.StringVar();self.out=tk.StringVar();self.mode=tk.StringVar(value='Встроенная в PDF');self.stamp=tk.BooleanVar(value=False);self.auto_clear_sign=tk.BooleanVar(value=True)
-        book=ttk.Notebook(root,padding=8);book.pack(fill='both',expand=True)
+        book=ttk.Notebook(root,padding=0);book.pack(fill='both',expand=True,padx=12,pady=10)
+        book.enable_traversal()
         self.book=book
-        sign=ttk.Frame(book,padding=9);ver=ttk.Frame(book,padding=9)
+        sign=ttk.Frame(book,padding=(12,8));ver=ttk.Frame(book,padding=(12,8))
         book.add(sign,text='Подписание');book.add(ver,text='Проверка')
         if self.update_enabled:
             self.update_tab=ttk.Frame(book,padding=12)
             book.add(self.update_tab,text='Обновления')
-            ttk.Label(self.update_tab,text='Обновления программы',
-                      font=('Segoe UI',14,'bold')).pack(anchor='w',pady=(0,8))
-            ttk.Label(self.update_tab,text=f'Текущая версия: {updates.VERSION}').pack(anchor='w')
+            ui_theme.heading(self.update_tab,'Обновления программы','GitHub Releases')
+            ttk.Label(self.update_tab,text=f'Текущая версия: {updates.VERSION}',style='Section.TLabel').pack(anchor='w',pady=(2,0))
             self.update_status=tk.StringVar(value='Проверка обновлений…')
-            ttk.Label(self.update_tab,textvariable=self.update_status).pack(anchor='w',pady=(12,8))
+            ttk.Label(self.update_tab,textvariable=self.update_status,style='Status.TLabel').pack(fill='x',pady=(10,8))
             self.update_button=ttk.Button(self.update_tab,text='Проверить обновления',
-                                          command=self.update_click)
+                                          command=self.update_click,style='Primary.TButton')
             self.update_button.pack(anchor='w')
-        ttk.Label(sign,text='Пакетное подписание',font=('Segoe UI',14,'bold')).pack(anchor='w',pady=(0,5))
+        ui_theme.heading(sign,'Пакетное подписание','УКЭП')
         self.row(sign,'Исходные PDF',self.inp,lambda:self.folder(self.inp))
         self.row(sign,'Результаты',self.out,lambda:self.folder(self.out))
         line=ttk.Frame(sign);line.pack(fill='x',pady=3)
@@ -193,19 +195,19 @@ class Window:
         self.combo=ttk.Combobox(line,state='readonly');self.combo.pack(side='left',fill='x',expand=True)
         ttk.Button(line,text='Обновить',command=self.refresh).pack(side='left',padx=(8,0))
         line=ttk.Frame(sign);line.pack(fill='x',pady=(5,4))
-        self.start=ttk.Button(line,text='Подписать папку',command=self.begin_sign);self.start.pack(side='left')
+        self.start=ttk.Button(line,text='Подписать папку',command=self.begin_sign,style='Primary.TButton');self.start.pack(side='left')
         self.cancel=ttk.Button(line,text='Остановить после текущего',command=self.stop.set,state='disabled')
         self.cancel.pack(side='left',padx=8)
         self.status=tk.StringVar(value='Готово к выбору папок.')
-        ttk.Label(line,textvariable=self.status).pack(side='right')
+        ttk.Label(line,textvariable=self.status,style='Muted.TLabel').pack(side='right')
         self.logs(sign,'sign')
-        ttk.Label(ver,text='Проверка полученных документов',font=('Segoe UI',14,'bold')).pack(anchor='w',pady=(0,5))
+        ui_theme.heading(ver,'Проверка подписи','PDF / SIG')
         self.vpdf=tk.StringVar(); self.vsig=tk.StringVar()
         self.row(ver,'Документ PDF',self.vpdf,lambda:self.file(self.vpdf,[('PDF','*.pdf')]))
         self.row(ver,'Отдельный SIG',self.vsig,lambda:self.file(self.vsig,[('Подпись','*.sig *.sgn *.p7s'),('Все файлы','*')]))
-        ttk.Label(ver,text='Для встроенной подписи оставьте поле SIG пустым.').pack(anchor='w',pady=5)
+        ttk.Label(ver,text='Для встроенной подписи оставьте поле SIG пустым.',style='Muted.TLabel').pack(anchor='w',pady=5)
         line=ttk.Frame(ver);line.pack(fill='x',pady=4)
-        self.verify_button=ttk.Button(line,text='Проверить',command=self.begin_verify);self.verify_button.pack(side='left')
+        self.verify_button=ttk.Button(line,text='Проверить',command=self.begin_verify,style='Primary.TButton');self.verify_button.pack(side='left')
         ttk.Button(line,text='Очистить SIG',command=lambda:self.vsig.set('')).pack(side='left',padx=8)
         self.logs(ver,'verify')
         root.after(100,self.pump)
@@ -225,8 +227,13 @@ class Window:
         if key=='sign':
             ttk.Checkbutton(footer,text='Очищать при каждом подписании',variable=self.auto_clear_sign).pack(side='left')
         ttk.Button(footer,text='Очистить лог',command=lambda:self.clear_log(key)).pack(side='right')
-        f=ttk.Frame(p);f.pack(fill='both',expand=True,pady=(6,0))
-        box=tk.Text(f,height=1,wrap='word',state='disabled',font=('Segoe UI',10),padx=8,pady=6)
+        ttk.Label(p,text='Журнал',style='Section.TLabel').pack(anchor='w',pady=(5,3))
+        f=ttk.Frame(p);f.pack(fill='both',expand=True)
+        box=tk.Text(f,height=1,wrap='word',state='disabled',font=('Segoe UI',9),padx=9,pady=6,
+                    background=ui_theme.PANEL,foreground=ui_theme.INK,
+                    selectbackground=ui_theme.TINT,selectforeground=ui_theme.INK,
+                    relief='flat',highlightthickness=1,highlightbackground=ui_theme.EDGE,
+                    highlightcolor=ui_theme.FOCUS)
         sc=ttk.Scrollbar(f,command=box.yview);box.configure(yscrollcommand=sc.set)
         sc.pack(side='right',fill='y');box.pack(side='left',fill='both',expand=True)
         self.loggers[key]=box
