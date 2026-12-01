@@ -28,12 +28,18 @@ try:
         assert not refresh.called
         assert w.update_button.winfo_ismapped()
         book = next(x for x in widgets(root) if isinstance(x, ttk.Notebook))
+        assert [book.tab(tab, "text") for tab in book.tabs()] == ["Подписание", "Проверка", "Обновления"]
+        assert root.winfo_children() == [book], "Update footer must not occupy the main window"
+        assert book.select() == book.tabs()[2], "Mandatory update must open its tab"
+        assert w.update_button in list(widgets(root.nametowidget(book.tabs()[2])))
         for index in (0, 1):
             book.select(index)
             root.update()
             clear = next(x for x in widgets(root.nametowidget(book.select()))
                          if isinstance(x, ttk.Button) and x.cget("text") == "Очистить лог")
             assert clear.winfo_ismapped() and clear.winfo_height() >= clear.winfo_reqheight()
+        book.select(2)
+        root.update()
         # User click retries after a failure without making old signing buttons available.
         with patch("app.updates.stage", side_effect=ValueError("Rejected")), patch("app.messagebox.showerror") as error:
             w.update_button.invoke()

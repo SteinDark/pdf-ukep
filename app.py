@@ -165,16 +165,21 @@ class Window:
         root.title(f'Подпись PDF • УКЭП {updates.VERSION}');root.geometry('820x520');root.minsize(700,470)
         root.protocol('WM_DELETE_WINDOW',self.close)
         self.inp=tk.StringVar();self.out=tk.StringVar();self.mode=tk.StringVar(value='Встроенная в PDF');self.stamp=tk.BooleanVar(value=False);self.auto_clear_sign=tk.BooleanVar(value=True)
-        if self.update_enabled:
-            update_bar=ttk.Frame(root,padding=(16,0,16,8))
-            update_bar.pack(side='bottom',fill='x')
-            self.update_button=ttk.Button(update_bar,text='Проверить обновления',command=self.update_click)
-            self.update_button.pack(side='right')
-            self.update_status=tk.StringVar(value='Проверка обновлений…')
-            ttk.Label(update_bar,textvariable=self.update_status).pack(side='left')
         book=ttk.Notebook(root,padding=8);book.pack(fill='both',expand=True)
+        self.book=book
         sign=ttk.Frame(book,padding=9);ver=ttk.Frame(book,padding=9)
         book.add(sign,text='Подписание');book.add(ver,text='Проверка')
+        if self.update_enabled:
+            self.update_tab=ttk.Frame(book,padding=12)
+            book.add(self.update_tab,text='Обновления')
+            ttk.Label(self.update_tab,text='Обновления программы',
+                      font=('Segoe UI',14,'bold')).pack(anchor='w',pady=(0,8))
+            ttk.Label(self.update_tab,text=f'Текущая версия: {updates.VERSION}').pack(anchor='w')
+            self.update_status=tk.StringVar(value='Проверка обновлений…')
+            ttk.Label(self.update_tab,textvariable=self.update_status).pack(anchor='w',pady=(12,8))
+            self.update_button=ttk.Button(self.update_tab,text='Проверить обновления',
+                                          command=self.update_click)
+            self.update_button.pack(anchor='w')
         ttk.Label(sign,text='Пакетное подписание',font=('Segoe UI',14,'bold')).pack(anchor='w',pady=(0,5))
         self.row(sign,'Исходные PDF',self.inp,lambda:self.folder(self.inp))
         self.row(sign,'Результаты',self.out,lambda:self.folder(self.out))
@@ -273,6 +278,7 @@ class Window:
                 self.initial_refresh_pending=False
                 self.root.after(0,self.refresh)
         else:
+            self.book.select(self.update_tab)
             self.update_status.set(f'Обновление до {record.version} обязательно.')
             self.update_button.configure(text='Обновить и открыть')
         self.sync_actions()
