@@ -18,12 +18,15 @@ from urllib.error import URLError
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-VERSION = "0.15"
+VERSION = "0.16"
 REPO = "SteinDark/pdf-ukep"
 LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES = f"https://github.com/{REPO}/releases/download"
 MANIFEST = "update-v1.json"
 SETUP_MANIFEST = "setup-v1.json"
+LINUX_MANIFEST = "linux-v1.json"
+LINUX_INDEX = f"https://api.github.com/repos/{REPO}/releases?per_page=50"
+LINUX_DOMAIN = b"pdf-ukep/linux-amd64/deb-v1\x00"
 MAX_EXE = 64 * 1024 * 1024
 MAX_RECORD = 4096
 DOMAIN = b"pdf-ukep/windows-x64/update-v1\x00"
@@ -49,17 +52,28 @@ def setup_name(version):
     return f"PDF-UKep-Setup-{version}.exe"
 
 
+def linux_name(version):
+    version_key(version)
+    return f"pdf-ukep_{version}_amd64.deb"
+
+
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
 
-def make_envelope(key, version, exe, *, setup=False):
+def signing_domain(setup, linux):
+    if setup and linux:
+        raise ValueError("Ambiguous package type")
+    return LINUX_DOMAIN if linux else (SETUP_DOMAIN if setup else DOMAIN)
+
+
+def make_envelope(key, version, exe, *, setup=False, linux=False):
     version_key(version)
     if not 0 < len(exe) <= MAX_EXE:
         raise ValueError("Invalid executable size")
     payload = canonical({"version": version, "size": len(exe), "sha256": hashlib.sha256(exe).hexdigest()})
     return canonical({"payload": base64.b64encode(payload).decode("ascii"),
-                      "signature": base64.b64encode(key.sign((SETUP_DOMAIN if setup else DOMAIN) + payload)).decode("ascii")})
+                      "signature": base64.b64encode(key.sign(signing_domain(setup, linux) + payload)).decode("ascii")})
 
 
 @dataclass(frozen=True)
@@ -72,7 +86,7 @@ class Manifest:
         return len(content) == self.size and hashlib.sha256(content).hexdigest() == self.sha256
 
 
-def verify(blob, public, *, setup=False):
+def verify(blob, public, *, setup=False, linux=False):
     try:
         if len(blob) > MAX_RECORD:
             raise ValueError()
@@ -81,7 +95,7 @@ def verify(blob, public, *, setup=False):
             raise ValueError()
         payload = base64.b64decode(signed["payload"], validate=True)
         sig = base64.b64decode(signed["signature"], validate=True)
-        Ed25519PublicKey.from_public_bytes(public).verify(sig, (SETUP_DOMAIN if setup else DOMAIN) + payload)
+        Ed25519PublicKey.from_public_bytes(public).verify(sig, signing_domain(setup, linux) + payload)
         fields = json.loads(payload)
         if (set(fields) != {"version", "size", "sha256"} or canonical(fields) != payload
                 or type(fields["size"]) is not int or not 0 < fields["size"] <= MAX_EXE
@@ -240,6 +254,52 @@ def start_installer(version, public, current, mode):
         (folder / setup_name(version)).unlink(missing_ok=True)
         folder.rmdir()
         raise
+
+
+def check_linux(current, cache, public, download=fetch):
+    best = None
+    try:
+        best = verify(read_limited(cache, MAX_RECORD), public, linux=True)
+    except (OSError, ValueError):
+        pass
+    try:
+        releases = json.loads(download(LINUX_INDEX, 1024 * 1024))
+        versions = [x["tag_name"][7:] for x in releases if isinstance(x, dict)
+                    and x.get("draft") is False and re.fullmatch(r"linux-v[0-9]+\.[0-9]+", x.get("tag_name", ""))]
+        version = max(versions, key=version_key)
+        if version_key(version) > max(version_key(current), version_key(best.version) if best else (0, 0)):
+            blob = download(f"{RELEASES}/linux-v{version}/{LINUX_MANIFEST}", MAX_RECORD)
+            record = verify(blob, public, linux=True)
+            if record.version == version:
+                best = record
+                remember(cache, blob)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        pass
+    return best if best and version_key(best.version) > version_key(current) else None
+
+
+def stage_linux(record, download=fetch):
+    name = linux_name(record.version)
+    data = download(f"{RELEASES}/linux-v{record.version}/{name}", record.size)
+    if not record.matches(data):
+        raise ValueError("Подлинность пакета Linux не подтверждена.")
+    directory = Path(tempfile.mkdtemp(prefix="pdf-ukep-update-"))
+    package = directory / name
+    with package.open("xb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return package
+
+
+def open_linux_package(package):
+    env = dict(os.environ)
+    env.pop("LD_LIBRARY_PATH", None)
+    original = env.pop("LD_LIBRARY_PATH_ORIG", "")
+    if original:
+        env["LD_LIBRARY_PATH"] = original
+    subprocess.Popen(["xdg-open", str(package)], env=env, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def stage(record, previous, download=fetch):

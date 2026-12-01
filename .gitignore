@@ -16,3 +16,5 @@ dist/
 .env*
 *.dpapi
 *.tmp
+dist-linux/
+/pdf-ukep.png

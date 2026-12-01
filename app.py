@@ -12,6 +12,9 @@ from pdfsign import (LIMIT,bounded_read,hold_copy,inspection,normalize_sig,
                      sign_into_folder,sign_replacement,SigningRestricted)
 
 def provider(operation, **args):
+    if sys.platform.startswith('linux'):
+        from linux_provider import provider as native_provider
+        return native_provider(operation, **args)
     script=Path(__file__).with_name('provider.ps1').read_text(encoding='utf-8-sig')
     ps=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
     encoded=base64.b64encode(script.encode('utf-16le')).decode()
@@ -62,7 +65,11 @@ def cades_worker(verb,thumb,payload=None):
     return normalize_sig(base64.b64decode(result[4:],validate=True))
 
 def sign_with(thumb,data):
-    cms=cades_worker('sign',thumb,data)
+    if sys.platform.startswith('linux'):
+        from linux_provider import sign
+        cms=sign(thumb,data)
+    else:
+        cms=cades_worker('sign',thumb,data)
     check=provider('verify',data=b64(data),cms=b64(cms))
     if (not check['trusted'] or len(check['items'])!=1
             or check['items'][0]['thumb'].upper()!=thumb.upper()):
@@ -164,7 +171,13 @@ class Window:
         self.events=queue.Queue();self.stop=threading.Event()
         self.busy=False; self.certs=[]; self.loggers={}
         root.title(f'Подпись PDF • УКЭП {updates.VERSION}');root.geometry('820x520');root.minsize(700,470)
-        root.iconbitmap(default=str(Path(__file__).with_name('pdf-ukep.ico')))
+        if sys.platform.startswith('linux'):
+            icon_path=Path(__file__).with_name('pdf-ukep.png')
+            if icon_path.is_file():
+                self.icon=tk.PhotoImage(file=str(icon_path))
+                root.iconphoto(True,self.icon)
+        else:
+            root.iconbitmap(default=str(Path(__file__).with_name('pdf-ukep.ico')))
         ui_theme.configure(root)
         root.protocol('WM_DELETE_WINDOW',self.close)
         self.inp=tk.StringVar();self.out=tk.StringVar();self.mode=tk.StringVar(value='Встроенная в PDF');self.stamp=tk.BooleanVar(value=False);self.auto_clear_sign=tk.BooleanVar(value=True)
@@ -283,11 +296,14 @@ class Window:
         self.update_gate=True
         self.update_status.set('Проверка обновлений…')
         self.sync_actions()
-        cache=Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'PDF-UKep' / 'known-update.json'
+        linux=sys.platform.startswith('linux')
+        cache=(Path(os.environ.get('XDG_CACHE_HOME') or (Path.home()/'.cache'))/'pdf-ukep'/'known-linux.json'
+               if linux else Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'PDF-UKep' / 'known-update.json')
 
         def run():
             try:
-                record=updates.check(updates.VERSION,cache,PUBLIC)
+                check=updates.check_linux if linux else updates.check
+                record=check(updates.VERSION,cache,PUBLIC)
             except Exception:
                 record=self.pending_update
             self.events.put(('update_check',record))
@@ -324,6 +340,10 @@ class Window:
         def run():
             try:
                 previous=Path(sys.executable).resolve()
+                if sys.platform.startswith('linux'):
+                    package=updates.stage_linux(record)
+                    self.events.put(('linux_update_ready',package))
+                    return
                 mode=updates.install_mode(previous)
                 if mode:
                     updates.start_installer(record.version,PUBLIC,previous,mode)
@@ -377,6 +397,18 @@ class Window:
                     self.update_status.set('Обновление обязательно. Не удалось установить.')
                     self.sync_actions()
                     messagebox.showerror('Обновление',a[0],parent=self.root)
+                if k=='linux_update_ready':
+                    self.update_running=self.update_installing=False
+                    self.update_status.set('Пакет скачан и проверен. Установите его и запустите программу снова.')
+                    self.sync_actions()
+                    try:
+                        updates.open_linux_package(a[0])
+                    except OSError:
+                        pass
+                    messagebox.showinfo('Обновление PDF-УКЭП',
+                        'Подтвердите установку в менеджере пакетов. Если он не открылся, '
+                        'установите проверенный файл вручную:\n'+str(a[0]),
+                        parent=self.root)
                 if k=='shortcut_error':
                     messagebox.showwarning('Ярлык не обновлён',
                         'Не удалось создать или заменить ярлык на рабочем столе. '
@@ -389,7 +421,7 @@ class Window:
                 if k=='certs':
                     self.certs=a[0]; self.combo['values']=[c['subject']+' | '+c['issuer']+' | до '+c['until']+' | '+c['thumb'][-8:] for c in self.certs]
                     self.combo.set('')
-                    if not self.certs:self.log('sign','В «Личных» Windows не найден действующий ГОСТ‑сертификат с закрытым ключом. Подключите Рутокен и проверьте регистрацию сертификата в КриптоПро.')
+                    if not self.certs:self.log('sign','В «Личных» не найден действующий ГОСТ‑сертификат с закрытым ключом. Подключите Рутокен и проверьте регистрацию сертификата в КриптоПро.')
                 if k=='planned':self.root.after(100,self.confirm_batch,*a)
                 if k=='held':self.root.after(100,self.offer_replacements,*a)
                 if k=='preview_question':
@@ -555,7 +587,7 @@ def main():
         return
     root=tk.Tk()
     window=Window(root)
-    if getattr(sys,'frozen',False):
+    if sys.platform=='win32' and getattr(sys,'frozen',False):
         current=Path(sys.executable).resolve()
         cleanup=tuple(sys.argv[2:]) if len(sys.argv)==4 and sys.argv[1]=='--finish-update' else ()
         # 0.12 launches the versioned EXE without a marker if its own

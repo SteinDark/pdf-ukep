@@ -1,4 +1,5 @@
 import unittest
+import sys
 from datetime import datetime,timezone,timedelta
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
@@ -8,6 +9,7 @@ from app import provider,b64
 from test_pdfsign import fixture
 from pdfsign import prepare,inspection
 
+@unittest.skipUnless(sys.platform == "win32", "Windows SignedCms integration")
 class NativeVerification(unittest.TestCase):
     def test_verify_real_cms_and_detect_tampering(self):
         key=rsa.generate_private_key(public_exponent=65537,key_size=2048)

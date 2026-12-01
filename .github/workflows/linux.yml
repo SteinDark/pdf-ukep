@@ -1,0 +1,34 @@
+name: Build Linux PDF-UKep
+on:
+  push:
+    branches: [linux-native]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  deb:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Prepare Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth fonts-dejavu-core libtk8.6 libtcl8.6
+          python -m pip install -r requirements-linux.txt
+      - name: Test and package
+        run: |
+          python -m unittest discover
+          sh build-linux.sh
+          sudo apt-get install -y ./dist-linux/pdf-ukep_*_amd64.deb
+          xvfb-run -a pdf-ukep --update-self-check /tmp/pdf-ukep-installed.txt
+          test "$(cat /tmp/pdf-ukep-installed.txt)" = "$(python -c 'import updates; print(updates.VERSION)')"
+          sudo apt-get remove -y pdf-ukep
+          test ! -e /usr/bin/pdf-ukep
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pdf-ukep-linux-amd64
+          path: dist-linux/*.deb
+          if-no-files-found: error

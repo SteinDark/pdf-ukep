@@ -13,8 +13,11 @@ FONT='SignersCyrillic'
 
 def _font():
     if FONT in pdfmetrics.getRegisteredFontNames(): return FONT
-    for name in ('segoeui.ttf','arial.ttf'):
-        p=Path(os.environ.get('WINDIR',r'C:\Windows'))/'Fonts'/name
+    candidates=[Path(os.environ.get('WINDIR',r'C:\Windows'))/'Fonts'/name
+                for name in ('segoeui.ttf','arial.ttf')]
+    candidates.append(Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'))
+    candidates.append(Path('/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf'))
+    for p in candidates:
         if p.is_file():
             pdfmetrics.registerFont(TTFont(FONT,str(p)))
             return FONT
