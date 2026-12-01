@@ -164,6 +164,7 @@ class Window:
         self.events=queue.Queue();self.stop=threading.Event()
         self.busy=False; self.certs=[]; self.loggers={}
         root.title(f'Подпись PDF • УКЭП {updates.VERSION}');root.geometry('820x520');root.minsize(700,470)
+        root.iconbitmap(default=str(Path(__file__).with_name('pdf-ukep.ico')))
         ui_theme.configure(root)
         root.protocol('WM_DELETE_WINDOW',self.close)
         self.inp=tk.StringVar();self.out=tk.StringVar();self.mode=tk.StringVar(value='Встроенная в PDF');self.stamp=tk.BooleanVar(value=False);self.auto_clear_sign=tk.BooleanVar(value=True)
@@ -372,6 +373,11 @@ class Window:
                     self.update_status.set('Обновление обязательно. Не удалось установить.')
                     self.sync_actions()
                     messagebox.showerror('Обновление',a[0],parent=self.root)
+                if k=='shortcut_error':
+                    messagebox.showwarning('Ярлык не обновлён',
+                        'Не удалось создать или заменить ярлык на рабочем столе. '
+                        'Если предыдущая версия была в этой папке, её файл сохранён.',
+                        parent=self.root)
                 if k=='update_restarted':
                     self.update_running=self.update_installing=False
                     self.root.destroy()
@@ -544,14 +550,23 @@ def main():
         except Exception as ex: target.write_text('FAILED: '+str(ex),encoding='utf-8')
         return
     root=tk.Tk()
-    Window(root)
-    if getattr(sys,'frozen',False) and len(sys.argv)==4 and sys.argv[1]=='--finish-update':
-        basename,encoded=sys.argv[2:]
-        def cleanup():
-            threading.Thread(target=updates.cleanup_after_restart,
-                             args=(Path(sys.executable).resolve(),basename,encoded,PUBLIC),
-                             daemon=True).start()
-        root.after(750,cleanup)
+    window=Window(root)
+    if getattr(sys,'frozen',False):
+        current=Path(sys.executable).resolve()
+        cleanup=tuple(sys.argv[2:]) if len(sys.argv)==4 and sys.argv[1]=='--finish-update' else ()
+        # 0.12 launches the versioned EXE without a marker if its own
+        # release cannot be authenticated for cleanup. Bridge that case.
+        bridge=(updates.VERSION=='0.13' and len(sys.argv)==1)
+        if current.name==updates.asset_name(updates.VERSION) and (cleanup or sys.argv[1:]==['--after-update'] or bridge):
+            def finish_update():
+                try:
+                    updates.refresh_desktop_shortcut(current)
+                except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+                    window.events.put(('shortcut_error',))
+                    return
+                if cleanup:
+                    updates.cleanup_after_restart(current,*cleanup,PUBLIC)
+            threading.Thread(target=finish_update,daemon=True).start()
     root.mainloop()
 
 if __name__=='__main__':main()

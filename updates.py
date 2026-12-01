@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import stat
+import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
@@ -17,7 +18,7 @@ from urllib.error import URLError
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-VERSION = "0.12"
+VERSION = "0.13"
 REPO = "SteinDark/pdf-ukep"
 LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES = f"https://github.com/{REPO}/releases/download"
@@ -232,6 +233,27 @@ def cleanup_after_restart(current_exe, basename, encoded, public):
     return False
 
 
+def refresh_desktop_shortcut(exe, desktop=None):
+    """Create or retarget this installation's links on the current user's desktop."""
+    if not re.fullmatch(r"PDF-UKep(?:-[0-9]+\.[0-9]+)?\.exe", exe.name, re.IGNORECASE):
+        raise ValueError("Unexpected shortcut target")
+    exe = exe.resolve(strict=True)
+    if not exe.is_file():
+        raise ValueError("Shortcut target is not a file")
+    script = Path(__file__).with_name("shortcut.ps1").read_text(encoding="utf-8-sig")
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    ps = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    if getattr(sys, "frozen", False):
+        import ctypes
+        ctypes.windll.kernel32.SetDllDirectoryW(None)
+    payload = json.dumps({"exe": str(exe), "desktop": str(desktop) if desktop else None}).encode()
+    result = subprocess.run([str(ps), "-NoProfile", "-NonInteractive", "-STA",
+                             "-EncodedCommand", encoded], input=payload, capture_output=True,
+                            creationflags=FLAGS, timeout=15)
+    if result.returncode:
+        raise RuntimeError("Desktop shortcut could not be written")
+
+
 def start_verified(record, target, cleanup=()):
     if target.is_symlink() or not record.matches(read_limited(target, record.size)):
         raise ValueError("Файл обновления изменился после загрузки.")
@@ -246,4 +268,4 @@ def start_verified(record, target, cleanup=()):
             raise RuntimeError("Новая версия не прошла проверку запуска. Прежний файл сохранён.")
     if target.is_symlink() or not record.matches(read_limited(target, record.size)):
         raise ValueError("Файл обновления изменился после проверки.")
-    return subprocess.Popen([str(target), *cleanup], cwd=target.parent, env=env, creationflags=FLAGS)
+    return subprocess.Popen([str(target), *(cleanup or ("--after-update",))], cwd=target.parent, env=env, creationflags=FLAGS)
