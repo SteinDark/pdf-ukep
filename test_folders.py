@@ -23,3 +23,20 @@ class Folders(unittest.TestCase):
             other=inp/'Приказ.pdf'; other.write_bytes(fixture())
             f=sign_into_folder(other,out,'embedded',lambda data:CMS)
             self.assertEqual([p.name for p in f.iterdir()],['Приказ_signed.pdf'])
+
+
+class RaceTest(unittest.TestCase):
+    def test_does_not_replace_occupied_directory_at_publication(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder=Path(root)
+            src=folder/'doc.pdf'
+            src.write_bytes(fixture())
+            output=folder/'out'
+            output.mkdir()
+            def signer(_):
+                (output/'doc').mkdir()
+                return CMS
+            with self.assertRaises(FileExistsError):
+                sign_into_folder(src,output,'detached',signer)
+            self.assertEqual(list(output.iterdir()),[output/'doc'])
+            self.assertEqual(list((output/'doc').iterdir()),[])

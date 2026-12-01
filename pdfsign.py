@@ -1,4 +1,4 @@
-import io, os, re, secrets, tempfile
+import io, os, re, secrets, sys, tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from pypdf import PdfReader, PdfWriter
@@ -97,6 +97,23 @@ def extract(data,name):
     total=der_length(raw)
     if total>len(raw) or any(raw[total:]): raise ValueError('Неверное заполнение контейнера.')
     return data[:b]+data[c:],raw[:total]
+
+def rename_noreplace(source,dest):
+    if os.name=='nt':
+        os.rename(source,dest)
+        return
+    if not sys.platform.startswith('linux'):
+        raise OSError('Операция поддерживается в Windows и Linux.')
+    import ctypes
+    libc=ctypes.CDLL(None,use_errno=True)
+    rename=libc.renameat2
+    rename.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
+    rename.restype=ctypes.c_int
+    # AT_FDCWD, RENAME_NOREPLACE: replace neither directories nor symlinks.
+    if rename(-100,os.fsencode(source),-100,os.fsencode(dest),1)!=0:
+        err=ctypes.get_errno()
+        raise OSError(err,os.strerror(err),os.fspath(dest))
+
 
 def publish(dest,data):
     fd,temp=tempfile.mkstemp(prefix='.pdf-ukep-',dir=dest.parent)
@@ -199,8 +216,7 @@ def sign_into_folder(source, output, mode, signer, *, folder_name=None, companio
         if snapshot is not None: publish(stage/source.name,snapshot)
         if preview is not None: publish(stage/(source.stem+"_сведения_о_подписях.pdf"),preview)
         for name,data in previous: publish(stage/name,data)
-        if os.name!='nt': raise OSError('Пакетный режим рассчитан на Windows.')
-        stage.rename(dest); committed=True
+        rename_noreplace(stage,dest); committed=True
         return dest
     finally:
         if not committed:
