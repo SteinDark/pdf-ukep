@@ -1,4 +1,4 @@
-Сборка PDF-UKep 0.10 (Windows x64)
+Сборка PDF-UKep 0.11 (Windows x64)
 
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install pypdf==6.21.4 cryptography==50.0.2 pyinstaller==6.22.3 reportlab==4.4.9

@@ -28,7 +28,7 @@ try:
         assert not refresh.called
         assert w.update_button.winfo_ismapped()
         book = next(x for x in widgets(root) if isinstance(x, ttk.Notebook))
-        assert [book.tab(tab, "text") for tab in book.tabs()] == ["Подписание", "Проверка", "Обновления"]
+        assert [book.tab(tab, "text") for tab in book.tabs()] == ["Подписание", "Проверка", "Обновления", "О программе"]
         assert root.winfo_children() == [book], "Update footer must not occupy the main window"
         assert book.select() == book.tabs()[2], "Mandatory update must open its tab"
         assert w.update_button in list(widgets(root.nametowidget(book.tabs()[2])))

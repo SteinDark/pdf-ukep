@@ -16,8 +16,20 @@ try:
         assert ttk.Style(root).lookup("Primary.TButton","background") == ACCENT
         assert w.loggers["sign"].cget("background") != SURFACE
         assert root.winfo_children() == [w.book]
-        assert [w.book.tab(x,"text") for x in w.book.tabs()] == ["Подписание","Проверка","Обновления"]
+        assert [w.book.tab(x,"text") for x in w.book.tabs()] == ["Подписание","Проверка","Обновления","О программе"]
         assert w.auto_clear_sign.get()
+        w.book.select(3)
+        root.update()
+        tab=root.nametowidget(w.book.tabs()[3])
+        labels=[str(c.cget("text")) for c in tab.winfo_children() if isinstance(c,ttk.Label)]
+        assert any("SteinDark" in t for t in labels)
+        from updates import VERSION
+        assert any(VERSION in t for t in labels)
+        link=next(c for c in tab.winfo_children() if isinstance(c,ttk.Button))
+        assert link.winfo_ismapped()
+        with patch("app.webbrowser.open",return_value=True) as open_link:
+            link.invoke()
+            open_link.assert_called_once_with("https://github.com/SteinDark/pdf-ukep")
     print("MODERN_THEME_WIRED_TO_REAL_WIDGETS")
 finally:
     root.destroy()

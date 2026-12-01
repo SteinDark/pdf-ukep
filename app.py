@@ -1,4 +1,4 @@
-import base64, json, os, queue, subprocess, sys, threading
+import base64, json, os, queue, subprocess, sys, threading, webbrowser
 import updates
 import ui_theme
 from update_public_key import PUBLIC
@@ -182,6 +182,17 @@ class Window:
             self.update_button=ttk.Button(self.update_tab,text='Проверить обновления',
                                           command=self.update_click,style='Primary.TButton')
             self.update_button.pack(anchor='w')
+        self.about_tab=ttk.Frame(book,padding=12)
+        book.add(self.about_tab,text='О программе')
+        ui_theme.heading(self.about_tab,'Подпись PDF • УКЭП','Windows x64')
+        ttk.Label(self.about_tab,text=f'Версия {updates.VERSION}  ·  Автор: SteinDark',
+                  style='Section.TLabel').pack(anchor='w',pady=(2,10))
+        ttk.Label(self.about_tab,text='Пакетное подписание PDF и проверка электронных подписей.\n'
+                  'Поддерживаются подписи внутри PDF и отдельные файлы SIG.',
+                  style='Status.TLabel',justify='left',wraplength=580).pack(fill='x',pady=(0,8))
+        ttk.Label(self.about_tab,text='Для подписания нужны КриптоПро CSP, CAdES и доступ к закрытому ключу.',
+                  style='Muted.TLabel',wraplength=580).pack(anchor='w',pady=(0,12))
+        ttk.Button(self.about_tab,text='Репозиторий на GitHub',command=self.open_project).pack(anchor='w')
         ui_theme.heading(sign,'Пакетное подписание','УКЭП')
         self.row(sign,'Исходные PDF',self.inp,lambda:self.folder(self.inp))
         self.row(sign,'Результаты',self.out,lambda:self.folder(self.out))
@@ -216,6 +227,15 @@ class Window:
             root.after(0,self.check_updates)
         else:
             root.after(200,self.refresh)
+
+    def open_project(self):
+        url=f'https://github.com/{updates.REPO}'
+        try:
+            opened=webbrowser.open(url)
+        except (webbrowser.Error,OSError):
+            opened=False
+        if not opened:
+            messagebox.showinfo('Репозиторий на GitHub',url,parent=self.root)
 
     def row(self,p,label,var,action):
         f=ttk.Frame(p);f.pack(fill='x',pady=3)
