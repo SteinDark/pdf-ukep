@@ -23,6 +23,7 @@ class NativeVerification(unittest.TestCase):
             result=provider('verify',data=b64(payload),cms=b64(signature))
             self.assertTrue(result['ok'])
             self.assertFalse(result['trusted'])
+            self.assertEqual(result['trust_route'],'local_then_windows')
             self.assertGreaterEqual(result['signature_ms'],0)
             self.assertGreaterEqual(result['trust_ms'],0)
         original=fixture()

@@ -1,4 +1,4 @@
-param([switch]$Server)
+param([switch]$Server,[string]$LocalTrustSource=(Join-Path $PSScriptRoot 'local_trust.cs'))
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 [Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
@@ -70,13 +70,37 @@ try {
         $trusted=$true
         $trustCode=$null
         $trustWatch=[Diagnostics.Stopwatch]::StartNew()
-        try{$ver.CheckSignature($false)}catch{
-            $trusted=$false;$ex=$_.Exception
-            while($ex.InnerException){$ex=$ex.InnerException}
-            $trustCode='{0:X8}' -f $ex.HResult
+        $trustRoute='local'
+        $useWindows=$false
+        $localFailure=$false
+        try {
+            if (-not ('PdfUkepLocalTrust' -as [type])) {
+                Add-Type -Path $LocalTrustSource
+            }
+            foreach ($entry in $ver.SignerInfos) {
+                if ($entry.CounterSignerInfos.Count -ne 0) {$useWindows=$true}
+                $verdict=[PdfUkepLocalTrust]::Evaluate($entry.Certificate,$ver.Certificates)
+                if ($verdict -eq 'fallback') {$useWindows=$true; continue}
+                if ($verdict -ne 'local') {
+                    $trusted=$false;$trustCode=$verdict;$trustRoute='local_rejected'
+                    break
+                }
+            }
+        } catch {
+            # An unavailable helper is not a trust decision; preserve the original check.
+            $localFailure=$true
+            $useWindows=$true
+        }
+        if ($trusted -and $useWindows) {
+            $trustRoute=if($localFailure){'windows_only'}else{'local_then_windows'}
+            try{$ver.CheckSignature($false)}catch{
+                $trusted=$false;$ex=$_.Exception
+                while($ex.InnerException){$ex=$ex.InnerException}
+                $trustCode='{0:X8}' -f $ex.HResult
+            }
         }
         $trustWatch.Stop()
-        [Console]::WriteLine((ConvertTo-Json -InputObject @{ok=$true;trusted=$trusted;items=$items;code=$trustCode;signature_ms=$sigWatch.ElapsedMilliseconds;trust_ms=$trustWatch.ElapsedMilliseconds} -Depth 4 -Compress))
+        [Console]::WriteLine((ConvertTo-Json -InputObject @{ok=$true;trusted=$trusted;items=$items;code=$trustCode;signature_ms=$sigWatch.ElapsedMilliseconds;trust_ms=$trustWatch.ElapsedMilliseconds;trust_route=$trustRoute} -Depth 4 -Compress))
         return 0
     }
 

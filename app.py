@@ -3,12 +3,14 @@ import updates
 from contextlib import contextmanager
 from time import perf_counter
 from types import SimpleNamespace
+from datetime import datetime
 import ui_theme
 from update_public_key import PUBLIC
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-from batchfolders import plan_batch,ensure_branch,resolve_companions
+from batchfolders import plan_batch,ensure_branch,resolve_companions,create_batch_root
+from folder_prefs import load_paths,save_paths
 from stamp_info import SignerLabel,clean_name,collect_previous
 from stamp_pdf import stamp_pages,visible_copy
 from pdfsign import (LIMIT,bounded_read,hold_copy,inspection,normalize_sig,
@@ -19,8 +21,8 @@ _provider_context=threading.local()
 
 def provider_command(server=False):
     script=Path(__file__).with_name('provider.ps1').read_text(encoding='utf-8-sig')
-    if server:
-        script='& {\n'+script+'\n} -Server'
+    local_source=str(Path(__file__).with_name('local_trust.cs').resolve()).replace("'","''")
+    script='& {\n'+script+"\n} -LocalTrustSource '"+local_source+"'"+(' -Server' if server else '')
     ps=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
     encoded=base64.b64encode(script.encode('utf-16le')).decode()
     if getattr(sys,'frozen',False):
@@ -210,6 +212,9 @@ def sign_with(thumb,data,*,report=None):
         check=provider('verify',data=b64(data),cms=b64(cms))
         if all(type(check.get(k)) is int for k in ('signature_ms','trust_ms')):
             details=f"; integrity={check['signature_ms']} ms; trust={check['trust_ms']} ms"
+            route=check.get('trust_route')
+            if route in ('local','local_then_windows','local_rejected','windows_only'):
+                details+=f"; route={route}"
         if (not check['trusted'] or len(check['items'])!=1
                 or check['items'][0]['thumb'].upper()!=thumb.upper()):
             raise RuntimeError('Созданная подпись не прошла проверку доверия или подписанта.')
@@ -305,6 +310,7 @@ def choose_documents(parent,files):
 class Window:
     def __init__(self,root,update_enabled=None):
         self.root=root;
+        self.diagnostics='--diagnostics' in sys.argv[1:]
         self.update_enabled=getattr(sys,'frozen',False) if update_enabled is None else update_enabled
         self.update_gate=self.update_enabled
         self.update_running=False
@@ -317,7 +323,8 @@ class Window:
         root.iconbitmap(default=str(Path(__file__).with_name('pdf-ukep.ico')))
         ui_theme.configure(root)
         root.protocol('WM_DELETE_WINDOW',self.close)
-        self.inp=tk.StringVar();self.out=tk.StringVar();self.mode=tk.StringVar(value='Встроенная в PDF');self.stamp=tk.BooleanVar(value=False);self.auto_clear_sign=tk.BooleanVar(value=True)
+        last_input,last_output=load_paths()
+        self.inp=tk.StringVar(value=last_input);self.out=tk.StringVar(value=last_output);self.mode=tk.StringVar(value='Встроенная в PDF');self.stamp=tk.BooleanVar(value=False);self.auto_clear_sign=tk.BooleanVar(value=True)
         book=ttk.Notebook(root,padding=0);book.pack(fill='both',expand=True,padx=12,pady=10)
         book.enable_traversal()
         self.book=book
@@ -416,8 +423,12 @@ class Window:
     def log(self,key,msg):
         box=self.loggers[key];box.configure(state='normal');box.insert('end',msg+'\n');box.see('end');box.configure(state='disabled')
     def folder(self,v):
-        p=filedialog.askdirectory(mustexist=True)
-        if p:v.set(p)
+        options={'mustexist':True,'parent':self.root}
+        if v.get():options['initialdir']=v.get()
+        p=filedialog.askdirectory(**options)
+        if p:
+            v.set(p)
+            save_paths(self.inp.get(),self.out.get())
     def file(self,v,types):
         p=filedialog.askopenfilename(filetypes=types)
         if p:v.set(p)
@@ -585,17 +596,21 @@ class Window:
         self.status.set('Подписание…')
         want_stamp=self.stamp.get()
         preview_choice=[]
+        started_at=datetime.now()
         def work():
+            batch_out=create_batch_root(out,started_at)
+            self.events.put(('log','sign',f'Папка пакета: {batch_out.name}'))
             held=[]; ok=0; errors=0
+            report=(lambda line:self.events.put(('log','sign',line))) if self.diagnostics else None
             for index,item in enumerate(files,1):
                 if self.stop.is_set():break
                 src=item.source
                 label=str(Path(*item.parents,src.name))
-                self.events.put(('log','sign',f'DIAG file={index}'))
+                if report:report(f'DIAG file={index}')
                 started=perf_counter()
                 try:
                     companions=resolve_companions(item,match_companion)
-                    output_dir=ensure_branch(out,item.parents)
+                    output_dir=ensure_branch(batch_out,item.parents)
                     def stamp_for(source_pdf,previous_sidecars):
                         try:
                             already=bool(previous_sidecars or inspection(source_pdf))
@@ -611,21 +626,21 @@ class Window:
                             current=clean_name(cert['subject'])
                             if not current:raise ValueError('В выбранном сертификате не указано имя.')
                             rows.append(SignerLabel(current,'current',cert['thumb'],cert['serial'],cert['valid_from'],cert['until']))
-                            if not already and mode=='embedded':
+                            if not already:
                                 return stamp_pages(rows,failed,preview=False),None
                             pages=stamp_pages(rows,failed,preview=True)
                             return None,visible_copy(source_pdf,pages)
                         except Exception as ex:
                             self.events.put(('log','sign',label+': плашка не создана: '+str(ex)))
                             return None,None
-                    folder=sign_into_folder(src,output_dir,mode,lambda data:sign_with(cert['thumb'],data,report=lambda line:self.events.put(('log','sign',line))),
+                    folder=sign_into_folder(src,output_dir,mode,lambda data:sign_with(cert['thumb'],data,report=report),
                                             folder_name=item.folder,companions=companions,
                                             stamp=stamp_for if want_stamp else None,signer_name=cert['subject'])
-                    _timing_line(lambda line:self.events.put(('log','sign',line)),'total',started,True)
+                    _timing_line(report,'total',started,True)
                     self.events.put(('log','sign',label+' → '+str(folder.relative_to(out))+(f' | прежних подписей: {len(companions)}' if companions else '')));ok+=1
                 except SigningRestricted:
                     try:
-                        saved=hold_copy(src,out,parents=item.parents,hold_name=hold_name,companions=companions)
+                        saved=hold_copy(src,batch_out,parents=item.parents,hold_name=hold_name,companions=companions)
                         held.append((saved,output_dir,label))
                         self.events.put(('log','sign',label+' → '+str(saved.relative_to(out))+' (отложен).'))
                     except Exception as ex:
@@ -715,12 +730,6 @@ def main():
             root=tk.Tk();root.withdraw();Window(root,update_enabled=False);root.update_idletasks();root.destroy()
             target.write_text('GUI_CADES_OK',encoding='utf-8')
         except Exception as ex: target.write_text('FAILED: '+str(ex),encoding='utf-8')
-        return
-    if getattr(sys,'frozen',False) and Path(sys.executable).name.casefold()=='pdf-ukep-batch-test.exe':
-        root=tk.Tk()
-        Window(root,update_enabled=False)
-        root.title('PDF-UKep 0.17 | Batch signing test')
-        root.mainloop()
         return
     if (getattr(sys,'frozen',False) and len(sys.argv)==1
             and updates.run_cached_if_available(Path(sys.executable).resolve(),PUBLIC)):

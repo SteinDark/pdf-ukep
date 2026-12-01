@@ -29,7 +29,8 @@ class ManagedUpdateTests(unittest.TestCase):
         with TemporaryDirectory() as d:
             root=Path(d)
             record=updates.verify(self.manifest,self.public)
-            with patch.object(updates,"stage",return_value=root/"PDF-UKep-0.18.exe"), \
+            with patch.object(updates,"VERSION","0.17"), \
+                 patch.object(updates,"stage",return_value=root/"PDF-UKep-0.18.exe"), \
                  patch.object(updates,"preflight",side_effect=RuntimeError("failure")):
                 with self.assertRaises(RuntimeError):
                     updates.start_managed(record,self.manifest,root,self.public)

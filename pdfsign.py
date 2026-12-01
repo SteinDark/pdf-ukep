@@ -31,6 +31,14 @@ class Draft:
         return (self.data[:self.start+1]+cms.hex().encode().ljust(CAP*2,b'0')
                 +self.data[self.end-1:])
 
+def incremental_writer(r):
+    w=PdfWriter(r, incremental=True)
+    # Reserve previous xref stream IDs too; pypdf clones only regular objects.
+    old_size=int(r.trailer['/Size'])
+    if not 1<=old_size<=1_000_000: raise ValueError('Недопустимый размер таблицы объектов PDF.')
+    w._objects.extend([None]*max(0,old_size-1-len(w._objects)))
+    return w
+
 def prepare(source,*,stamp_pages=None):
     r=reader(source)
     fields=r.get_fields() or {}
@@ -44,11 +52,7 @@ def prepare(source,*,stamp_pages=None):
             raise SigningRestricted('В PDF есть ограничения существующей подписи. Используйте штатный редактор для такого файла.')
     if any(x.error for x in inspection(source)):
         raise ValueError('Не удалось прочитать существующую подпись. Исходный PDF не изменён.')
-    w=PdfWriter(r, incremental=True)
-    # Reserve previous xref stream IDs too; pypdf clones only regular objects.
-    old_size=int(r.trailer['/Size'])
-    if not 1<=old_size<=1_000_000: raise ValueError('Недопустимый размер таблицы объектов PDF.')
-    w._objects.extend([None]*max(0,old_size-1-len(w._objects)))
+    w=incremental_writer(r)
     if not len(w.pages):
         raise ValueError('PDF не содержит страниц.')
     if stamp_pages is not None:
@@ -110,6 +114,24 @@ def publish(dest,data):
     finally:
         Path(temp).unlink(missing_ok=True)
 
+def stamp_unsigned_detached(source,pages):
+    r=reader(source)
+    if '/Perms' in r.root_object or inspection(source):
+        raise ValueError('Нельзя добавить штамп в PDF, защищённый прежней подписью.')
+    w=incremental_writer(r)
+    original_pages=len(w.pages)
+    if not original_pages:
+        raise ValueError('PDF не содержит страниц.')
+    extras=reader(pages).pages
+    if not len(extras):
+        raise ValueError('Штамп не содержит страниц.')
+    for page in extras: w.add_page(page)
+    buf=io.BytesIO();w.write(buf);result=buf.getvalue()
+    # The detached signature covers the complete, final stamped document.
+    if not result.startswith(source) or len(reader(result).pages)!=original_pages+len(extras):
+        raise ValueError('Не удалось безопасно добавить штамп в PDF.')
+    return result
+
 def sign_one(source,directory,mode,signer,*,output_name=None,on_input=None,stamp=None):
     if mode not in ('embedded','detached'): raise ValueError('Неизвестный режим.')
     source=Path(source)
@@ -121,6 +143,8 @@ def sign_one(source,directory,mode,signer,*,output_name=None,on_input=None,stamp
     if on_input: on_input(data)
     if mode=='detached':
         if not data.startswith(b'%PDF-'): raise ValueError('Файл не является PDF.')
+        pages=stamp() if stamp else None
+        if pages is not None: data=stamp_unsigned_detached(data,pages)
         result=signer(data)
     else:
         draft=prepare(data,stamp_pages=stamp() if stamp else None)
@@ -184,6 +208,8 @@ def sign_into_folder(source, output, mode, signer, *, folder_name=None, companio
         def keep_original(data):
             nonlocal snapshot, embedded_pages, preview
             if stamp: embedded_pages,preview=stamp(data,[b for _,b in previous])
+            if previous and embedded_pages is not None:
+                raise ValueError('Нельзя добавить штамп в PDF, у которого уже есть отдельная подпись.')
             if previous or mode=='detached': snapshot=data
         sig_name=None
         if mode=='detached' and signer_name is not None:
