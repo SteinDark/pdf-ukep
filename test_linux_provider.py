@@ -68,3 +68,28 @@ class LinuxReleaseTests(unittest.TestCase):
                 self.assertTrue(url.endswith("/linux-v0.17/linux-v1.json"))
                 return blob
             self.assertEqual(updates.check_linux("0.16", Path(root) / "cache", public, fetch).version, "0.17")
+
+
+class CmsIdentityTest(unittest.TestCase):
+    def test_read_identity_from_detached_der(self):
+        from importlib.util import find_spec
+        if not find_spec("asn1crypto"):
+            self.skipTest("Linux-only CMS dependency")
+        from datetime import timedelta
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.hazmat.primitives.serialization import Encoding, pkcs7
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Тестовый Подписант")])
+        now = datetime.now(timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                .serial_number(123).not_valid_before(now-timedelta(days=1))
+                .not_valid_after(now+timedelta(days=1)).sign(key, hashes.SHA256()))
+        builder = pkcs7.PKCS7SignatureBuilder().set_data(b"test").add_signer(cert, key, hashes.SHA256())
+        data = builder.sign(Encoding.DER, [pkcs7.PKCS7Options.DetachedSignature, pkcs7.PKCS7Options.Binary])
+        signer, = provider.cms_signers(data)
+        self.assertEqual(signer["name"], "Тестовый Подписант")
+        self.assertEqual(signer["thumb"], cert.fingerprint(hashes.SHA1()).hex().upper())
+        with self.assertRaises(RuntimeError):
+            provider.cms_signers(builder.sign(Encoding.DER, [pkcs7.PKCS7Options.Binary]))

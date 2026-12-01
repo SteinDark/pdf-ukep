@@ -12,8 +12,8 @@ test "$(dpkg --print-architecture)" = amd64
 mkdir -p "$output"
 python -c 'from PIL import Image; Image.open("pdf-ukep.ico").save("pdf-ukep.png")'
 python -m PyInstaller --noconfirm --onedir --windowed --name pdf-ukep \
-  --add-data 'pdf-ukep.png:.' --distpath "$stage/compiled" --workpath "$stage/work" \
-  --specpath "$stage" app.py
+  --add-data "$base/pdf-ukep.png:." --distpath "$stage/compiled" --workpath "$stage/work" \
+  --specpath "$stage" "$base/app.py"
 target="$stage/pkg"
 install -d "$target/DEBIAN" "$target/opt/pdf-ukep" "$target/usr/bin" \
   "$target/usr/share/applications" "$target/usr/share/icons/hicolor/256x256/apps" \
