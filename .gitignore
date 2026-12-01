@@ -18,3 +18,4 @@ dist/
 *.tmp
 dist-linux/
 /pdf-ukep.png
+linux-compat/
