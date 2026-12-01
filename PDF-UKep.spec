@@ -29,7 +29,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='PDF-UKep-Diagnostics',
+    name='PDF-UKep-Batch-Test',
     icon='pdf-ukep.ico',
     debug=False,
     bootloader_ignore_signals=False,

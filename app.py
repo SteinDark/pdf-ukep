@@ -1,7 +1,8 @@
-import base64, json, os, queue, subprocess, sys, threading, webbrowser
+import base64, json, os, queue, re, subprocess, sys, threading, webbrowser
 import updates
 from contextlib import contextmanager
 from time import perf_counter
+from types import SimpleNamespace
 import ui_theme
 from update_public_key import PUBLIC
 from pathlib import Path
@@ -29,8 +30,9 @@ def provider_command(server=False):
 
 
 class SignatureSession:
-    """One private, bounded verification process for the current batch."""
-    def __init__(self):
+    """One private, bounded pipe process for the current batch."""
+    def __init__(self,command=None):
+        self.command=command
         self.child=None
         self.requests=queue.Queue()
         self.responses=queue.Queue()
@@ -54,7 +56,7 @@ class SignatureSession:
 
     def exchange(self,data):
         if self.child is None:
-            child=subprocess.Popen(provider_command(server=True),stdin=subprocess.PIPE,
+            child=subprocess.Popen(self.command or provider_command(server=True),stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                                    creationflags=subprocess.CREATE_NO_WINDOW)
             self.child=child
@@ -125,20 +127,61 @@ def provider(operation, **args):
     return result
 
 def b64(data): return base64.b64encode(data).decode('ascii')
+@contextmanager
+def cades_batch():
+    if getattr(_provider_context,'signing',None) is not None:
+        yield
+        return
+    session=SimpleNamespace(pipe=None,thumb=None)
+    _provider_context.signing=session
+    try:
+        yield
+    finally:
+        del _provider_context.signing
+        if session.pipe is not None:
+            session.pipe.close()
+
+
 def cades_worker(verb,thumb,payload=None):
+    if not re.fullmatch(r'[0-9A-Fa-f]{40}',thumb):
+        raise ValueError('Invalid certificate thumbprint')
     script=Path(__file__).with_name('signer.vbs')
     engine=Path(os.environ['SystemRoot'])/'System32/cscript.exe'
     cmd=[str(engine),'//nologo','//B',str(script)]
-    lines=[verb,thumb]
-    if payload is not None: lines.append(b64(payload))
-    try:
-        run=subprocess.run(cmd,input=('\r\n'.join(lines)+'\r\n').encode('ascii'),
-                           capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW,
-                           timeout=600,check=False)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError('КриптоПро не ответил за 10 минут.') from None
-    result=run.stdout.decode('ascii',errors='replace').strip()
-    if run.returncode or result.startswith('ERROR|'):
+    batch=getattr(_provider_context,'signing',None) if verb=='sign' else None
+    if batch is not None:
+        if not payload:
+            raise ValueError('Empty signing payload')
+        thumb=thumb.upper()
+        if batch.thumb is None:
+            batch.thumb=thumb
+        elif batch.thumb!=thumb:
+            raise ValueError('Unexpected signer for this batch')
+        if batch.pipe is None:
+            batch.pipe=SignatureSession(cmd+['batch'])
+        try:
+            stdout=batch.pipe.exchange(thumb.encode('ascii')+b'|'+base64.b64encode(payload))
+            status=0
+        except (OSError,RuntimeError):
+            batch.pipe.close()
+            batch.pipe=None
+            raise
+    else:
+        lines=[verb,thumb]
+        if payload is not None: lines.append(b64(payload))
+        try:
+            run=subprocess.run(cmd,input=('\r\n'.join(lines)+'\r\n').encode('ascii'),
+                               capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW,
+                               timeout=600,check=False)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError('КриптоПро не ответил за 10 минут.') from None
+        stdout=run.stdout
+        status=run.returncode
+    result=stdout.decode('ascii',errors='replace').strip()
+    if status or result.startswith('ERROR|'):
+        if batch is not None:
+            batch.pipe.close()
+            batch.pipe=None
         fields=result.split('|')
         if len(fields)==3 and fields[0]=='ERROR':
             stage={'create_store':'загрузка КриптоПро','open_store':'открытие хранилища',
@@ -462,7 +505,11 @@ class Window:
         def run():
             try:
                 with provider_batch():
-                    fn()
+                    if key=='sign':
+                        with cades_batch():
+                            fn()
+                    else:
+                        fn()
             except Exception as ex:self.events.put(('log',key,str(ex)))
             finally:self.events.put(('idle',))
         threading.Thread(target=run,daemon=True).start()
@@ -669,10 +716,10 @@ def main():
             target.write_text('GUI_CADES_OK',encoding='utf-8')
         except Exception as ex: target.write_text('FAILED: '+str(ex),encoding='utf-8')
         return
-    if getattr(sys,'frozen',False) and Path(sys.executable).name.casefold()=='pdf-ukep-diagnostics.exe':
+    if getattr(sys,'frozen',False) and Path(sys.executable).name.casefold()=='pdf-ukep-batch-test.exe':
         root=tk.Tk()
         Window(root,update_enabled=False)
-        root.title('PDF-UKep 0.17 | Signing timing diagnostic')
+        root.title('PDF-UKep 0.17 | Batch signing test')
         root.mainloop()
         return
     if (getattr(sys,'frozen',False) and len(sys.argv)==1
