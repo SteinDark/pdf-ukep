@@ -1,11 +1,18 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+from pathlib import Path
+import ssl
+
+# Some Windows runtimes supplement ssl.py with certificate-distrust policy
+# data loaded relative to the module. Preserve that policy in the frozen app.
+tls_policy_data = [(str(p), '.') for p in Path(ssl.__file__).parent.glob("*-rejected-cas.pem")
+                   if p.is_file()]
 
 a = Analysis(
     ['app.py'],
     pathex=[],
     binaries=[],
-    datas=[('provider.ps1', '.'), ('signer.vbs', '.')],
+    datas=[('provider.ps1', '.'), ('signer.vbs', '.')] + tls_policy_data,
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

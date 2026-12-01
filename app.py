@@ -475,6 +475,18 @@ class Window:
         self.worker(work,'verify')
 
 def main():
+    if len(sys.argv)==4 and sys.argv[1]=='--check-update-channel':
+        from tempfile import TemporaryDirectory
+        target=Path(sys.argv[2])
+        try:
+            current=sys.argv[3]
+            updates.version_key(current)
+            with TemporaryDirectory(prefix='pdf-ukep-channel-check-') as folder:
+                record=updates.check(current,Path(folder)/'known.json',PUBLIC)
+            target.write_text(record.version if record else 'NO_VERIFIED_UPDATE',encoding='utf-8')
+        except Exception:
+            target.write_text('CHECK_FAILED',encoding='utf-8')
+        return
     if len(sys.argv)==3 and sys.argv[1]=='--update-self-check':
         target=Path(sys.argv[2])
         root=tk.Tk()
@@ -489,6 +501,10 @@ def main():
     if len(sys.argv)==3 and sys.argv[1]=='--self-check':
         target=Path(sys.argv[2])
         try:
+            import ssl
+            tls=ssl.create_default_context()
+            if not tls.check_hostname or tls.verify_mode!=ssl.CERT_REQUIRED:
+                raise RuntimeError('Self-check: TLS validation is unavailable')
             provider('probe')
             from pdfsign import reader
             sample=stamp_pages([SignerLabel('Иванов Иван Иванович','current')],0,preview=True)
