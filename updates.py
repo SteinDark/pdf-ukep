@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import stat
 import tempfile
 import time
 from urllib.parse import urlsplit
@@ -16,7 +17,7 @@ from urllib.error import URLError
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-VERSION = "0.11"
+VERSION = "0.12"
 REPO = "SteinDark/pdf-ukep"
 LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES = f"https://github.com/{REPO}/releases/download"
@@ -182,7 +183,56 @@ def stage(record, previous, download=fetch):
     return target
 
 
-def start_verified(record, target):
+def _regular(path):
+    return stat.S_ISREG(path.lstat().st_mode)
+
+
+def cleanup_arguments(previous, public, download=fetch):
+    """Offer cleanup only for a byte-identical, signed release that is running."""
+    if previous.name not in ("PDF-UKep.exe", asset_name(VERSION)):
+        return []
+    try:
+        blob = download(f"{RELEASES}/v{VERSION}/{MANIFEST}", MAX_RECORD)
+        manifest = verify(blob, public)
+        if (manifest.version == VERSION and _regular(previous)
+                and manifest.matches(read_limited(previous, manifest.size))):
+            return ["--finish-update", previous.name, base64.urlsafe_b64encode(blob).decode("ascii")]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def remove_predecessor(current_exe, current_version, basename, encoded, public):
+    """Remove only the exact previous release next to a named new executable."""
+    try:
+        if len(encoded) > 5500 or current_exe.name != asset_name(current_version):
+            return False
+        manifest = verify(base64.b64decode(encoded, altchars=b"-_", validate=True), public)
+        if (version_key(manifest.version) >= version_key(current_version)
+                or basename not in ("PDF-UKep.exe", asset_name(manifest.version))):
+            return False
+        old = current_exe.parent / basename
+        if not _regular(old) or not manifest.matches(read_limited(old, manifest.size)):
+            return False
+        old.unlink()
+        return True
+    except (FileNotFoundError, ValueError):
+        return False
+
+
+def cleanup_after_restart(current_exe, basename, encoded, public):
+    # The old one-file bootloader can briefly keep the executable open.
+    for _ in range(30):
+        try:
+            return remove_predecessor(current_exe, VERSION, basename, encoded, public)
+        except PermissionError:
+            time.sleep(1)
+        except OSError:
+            return False
+    return False
+
+
+def start_verified(record, target, cleanup=()):
     if target.is_symlink() or not record.matches(read_limited(target, record.size)):
         raise ValueError("Файл обновления изменился после загрузки.")
     # A fresh process must load its bundled modules and build its Tk window before handoff.
@@ -196,4 +246,4 @@ def start_verified(record, target):
             raise RuntimeError("Новая версия не прошла проверку запуска. Прежний файл сохранён.")
     if target.is_symlink() or not record.matches(read_limited(target, record.size)):
         raise ValueError("Файл обновления изменился после проверки.")
-    return subprocess.Popen([str(target)], cwd=target.parent, env=env, creationflags=FLAGS)
+    return subprocess.Popen([str(target), *cleanup], cwd=target.parent, env=env, creationflags=FLAGS)

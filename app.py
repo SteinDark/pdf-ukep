@@ -322,8 +322,10 @@ class Window:
 
         def run():
             try:
-                target=updates.stage(record,Path(sys.executable).resolve())
-                updates.start_verified(record,target)
+                previous=Path(sys.executable).resolve()
+                target=updates.stage(record,previous)
+                cleanup=updates.cleanup_arguments(previous,PUBLIC)
+                updates.start_verified(record,target,cleanup)
             except PermissionError:
                 self.events.put(('update_error','Нет доступа на запись в папку программы. Скачайте новую версию с GitHub и распакуйте её в доступную папку.'))
             except Exception as ex:
@@ -541,6 +543,15 @@ def main():
             target.write_text('GUI_CADES_OK',encoding='utf-8')
         except Exception as ex: target.write_text('FAILED: '+str(ex),encoding='utf-8')
         return
-    root=tk.Tk();Window(root);root.mainloop()
+    root=tk.Tk()
+    Window(root)
+    if getattr(sys,'frozen',False) and len(sys.argv)==4 and sys.argv[1]=='--finish-update':
+        basename,encoded=sys.argv[2:]
+        def cleanup():
+            threading.Thread(target=updates.cleanup_after_restart,
+                             args=(Path(sys.executable).resolve(),basename,encoded,PUBLIC),
+                             daemon=True).start()
+        root.after(750,cleanup)
+    root.mainloop()
 
 if __name__=='__main__':main()
