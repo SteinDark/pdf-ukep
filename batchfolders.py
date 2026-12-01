@@ -1,5 +1,6 @@
 import os, re, stat
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 @dataclass(frozen=True)
@@ -45,6 +46,40 @@ def plan_batch(source,output):
     while hold.casefold() in reserved_root:
         hold=f'{base} ({i})'; i+=1
     return plan,hold
+
+def create_batch_root(out: Path, started_at: datetime) -> Path:
+    """Create a fresh batch directory using the supplied local date and time."""
+    path = Path(out)
+    if '..' in path.parts:
+        raise ValueError('Invalid results directory.')
+    path = path.absolute()
+
+    def identity(entry):
+        state = entry.lstat()
+        is_reparse = getattr(state, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)
+        if not stat.S_ISDIR(state.st_mode) or is_reparse:
+            raise ValueError('Results must use an existing directory without links.')
+        return state.st_dev, state.st_ino
+
+    # Check the destination before walking into any of its descendants.
+    for parent in reversed(path.parents):
+        identity(parent)
+    out_identity = identity(path)
+    name = started_at.strftime('%Y-%m-%d_%H-%M-%S')
+    for n in range(1, 10001):
+        candidate = path / (name if n == 1 else f'{name} ({n})')
+        if identity(path) != out_identity:
+            raise ValueError('Results directory changed while starting the batch.')
+        try:
+            candidate.mkdir()
+        except FileExistsError:
+            continue
+        if identity(path) != out_identity:
+            raise ValueError('Results directory changed while starting the batch.')
+        identity(candidate)
+        return candidate
+    raise FileExistsError('Could not reserve a unique batch directory.')
+
 
 def ensure_branch(root,parents):
     current=Path(root)

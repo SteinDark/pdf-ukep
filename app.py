@@ -5,7 +5,9 @@ from update_public_key import PUBLIC
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-from batchfolders import plan_batch,ensure_branch,resolve_companions
+from batchfolders import create_batch_root,plan_batch,ensure_branch,resolve_companions
+from datetime import datetime
+from folder_prefs import load_paths,save_paths
 from stamp_info import SignerLabel,clean_name,collect_previous
 from stamp_pdf import stamp_pages,visible_copy
 from pdfsign import (LIMIT,bounded_read,hold_copy,inspection,normalize_sig,
@@ -66,11 +68,12 @@ def cades_worker(verb,thumb,payload=None):
 
 def sign_with(thumb,data):
     if sys.platform.startswith('linux'):
-        from linux_provider import sign
+        from linux_provider import inspect as inspect_linux, sign
         cms=sign(thumb,data)
+        check=inspect_linux('verify_new',data,cms,expected_thumb=thumb)
     else:
         cms=cades_worker('sign',thumb,data)
-    check=provider('verify',data=b64(data),cms=b64(cms))
+        check=provider('verify',data=b64(data),cms=b64(cms))
     if (not check['trusted'] or len(check['items'])!=1
             or check['items'][0]['thumb'].upper()!=thumb.upper()):
         raise RuntimeError('Созданная подпись не прошла проверку доверия или подписанта.')
@@ -180,7 +183,8 @@ class Window:
             root.iconbitmap(default=str(Path(__file__).with_name('pdf-ukep.ico')))
         ui_theme.configure(root)
         root.protocol('WM_DELETE_WINDOW',self.close)
-        self.inp=tk.StringVar();self.out=tk.StringVar();self.mode=tk.StringVar(value='Встроенная в PDF');self.stamp=tk.BooleanVar(value=False);self.auto_clear_sign=tk.BooleanVar(value=True)
+        last_input,last_output=load_paths()
+        self.inp=tk.StringVar(value=last_input);self.out=tk.StringVar(value=last_output);self.mode=tk.StringVar(value='Встроенная в PDF');self.stamp=tk.BooleanVar(value=False);self.auto_clear_sign=tk.BooleanVar(value=True)
         book=ttk.Notebook(root,padding=0);book.pack(fill='both',expand=True,padx=12,pady=10)
         book.enable_traversal()
         self.book=book
@@ -279,8 +283,12 @@ class Window:
     def log(self,key,msg):
         box=self.loggers[key];box.configure(state='normal');box.insert('end',msg+'\n');box.see('end');box.configure(state='disabled')
     def folder(self,v):
-        p=filedialog.askdirectory(mustexist=True)
-        if p:v.set(p)
+        options={'mustexist':True,'parent':self.root}
+        if v.get():options['initialdir']=v.get()
+        p=filedialog.askdirectory(**options)
+        if p:
+            v.set(p)
+            save_paths(self.inp.get(),self.out.get())
     def file(self,v,types):
         p=filedialog.askopenfilename(filetypes=types)
         if p:v.set(p)
@@ -457,7 +465,11 @@ class Window:
         self.status.set('Подписание…')
         want_stamp=self.stamp.get()
         preview_choice=[]
+        started_at=datetime.now()
         def work():
+            if self.stop.is_set():return
+            batch_out=create_batch_root(out,started_at)
+            self.events.put(('log','sign','П а п к а   п а к е т а :  '+str(batch_out)))
             held=[]; ok=0; errors=0
             for item in files:
                 if self.stop.is_set():break
@@ -465,7 +477,7 @@ class Window:
                 label=str(Path(*item.parents,src.name))
                 try:
                     companions=resolve_companions(item,match_companion)
-                    output_dir=ensure_branch(out,item.parents)
+                    output_dir=ensure_branch(batch_out,item.parents)
                     def stamp_for(source_pdf,previous_sidecars):
                         try:
                             already=bool(previous_sidecars or inspection(source_pdf))
@@ -481,7 +493,7 @@ class Window:
                             current=clean_name(cert['subject'])
                             if not current:raise ValueError('В выбранном сертификате не указано имя.')
                             rows.append(SignerLabel(current,'current',cert['thumb'],cert['serial'],cert['valid_from'],cert['until']))
-                            if not already and mode=='embedded':
+                            if not already:
                                 return stamp_pages(rows,failed,preview=False),None
                             pages=stamp_pages(rows,failed,preview=True)
                             return None,visible_copy(source_pdf,pages)
@@ -494,7 +506,7 @@ class Window:
                     self.events.put(('log','sign',label+' → '+str(folder.relative_to(out))+(f' | прежних подписей: {len(companions)}' if companions else '')));ok+=1
                 except SigningRestricted:
                     try:
-                        saved=hold_copy(src,out,parents=item.parents,hold_name=hold_name,companions=companions)
+                        saved=hold_copy(src,batch_out,parents=item.parents,hold_name=hold_name,companions=companions)
                         held.append((saved,output_dir,label))
                         self.events.put(('log','sign',label+' → '+str(saved.relative_to(out))+' (отложен).'))
                     except Exception as ex:

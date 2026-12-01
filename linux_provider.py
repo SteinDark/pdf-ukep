@@ -124,8 +124,52 @@ def cms_signers(blob):
         raise RuntimeError("Не удалось однозначно определить подписанта в отсоединённой подписи.") from None
 
 
-def inspect(operation, payload, cms):
+
+# CryptoPro cryptcp 5.0 R2/R3 documents -errchain -nonet: cached URLs only,
+# with the full validity/revocation policy unchanged. Never retry a revoked
+# certificate, invalid signature, unknown error, or genuine key/PIN failure.
+_CACHE_ERRORS = {0x80092012, 0x80092013, 0x800B0109, 0x800B010A, 0x800B010E}
+_CACHE_CHAIN_MASK = 0x00000020 | 0x00000040 | 0x00010000 | 0x00020000 | 0x01000000
+_CHAIN_STATUS = re.compile(
+    r"(?:chain status|\u0441\u0442\u0430\u0442\u0443\u0441 \u0446\u0435\u043f\u043e\u0447\u043a\u0438)\s*[:=]?\s*(?:0x)?([a-f0-9]{1,8})(?![a-f0-9])", re.I
+)
+_UNSUPPORTED_NONET = re.compile(
+    r"^(?:error:\s*)?(?:unknown|unrecognized|invalid|unsupported)\s+(?:option|parameter|switch)\s*[:=]?\s*['\"]?-nonet['\"]?\.?\s*$",
+    re.I | re.M,
+)
+
+
+def retry_online(code, output):
+    statuses = [int(v, 16) for v in _CHAIN_STATUS.findall(output)]
+    if any(status & ~_CACHE_CHAIN_MASK for status in statuses):
+        return False
+    parsed = int(code, 16) if re.fullmatch(r"0x[a-fA-F0-9]{8}", code) else None
+    if parsed in _CACHE_ERRORS:
+        return True
+    # Some cryptcp versions report a generic failure with the actual bitmask
+    # in the diagnostic above the final exit code.
+    generic = code in ("1", "2", "0x00000001", "0x00000002", "0x20000133")
+    return generic and (any(statuses) or bool(_UNSUPPORTED_NONET.search(output)))
+
+
+def run_full_policy(args, *, reset_output=None):
+    # options are separate argv entries; args include the operation and
+    # input/output paths, never user-controlled command-line options.
+    i = args.index("-errchain")
+    ok, code, output = run_tool("cryptcp", [*args[:i+1], "-nonet", *args[i+1:]])
+    if ok or not retry_online(code, output):
+        return ok, code, "local"
+    if reset_output is not None:
+        reset_output.unlink(missing_ok=True)
+    ok, code, _ = run_tool("cryptcp", args)
+    return ok, code, "local_then_cryptopro"
+
+
+def inspect(operation, payload, cms, *, expected_thumb=None):
     items = cms_signers(cms)
+    if operation == "verify_new":
+        if len(items) != 1 or items[0]["thumb"] != thumbprint(expected_thumb):
+            raise RuntimeError("Созданная подпись не соответствует выбранному сертификату.")
     with tempfile.TemporaryDirectory(prefix="pdf-ukep-csp-") as work:
         source = Path(work) / "payload"
         signature = Path(work) / "signature.sgn"
@@ -138,13 +182,22 @@ def inspect(operation, payload, cms):
                 if not ok:
                     return False, code
             return True, ""
-        matched, code = check("-nochain")
-        if operation in ("match", "describe"):
-            return {"ok": True, "matched": matched, "items": items if matched else []}
-        if not matched:
-            raise RuntimeError("Подпись не совпадает с данными или не читается КриптоПро: " + code)
-        trusted, code = check("-errchain")
-        return {"ok": True, "trusted": trusted, "items": items, "code": code}
+        if operation != "verify_new":
+            matched, code = check("-nochain")
+            if operation in ("match", "describe"):
+                return {"ok": True, "matched": matched, "items": items if matched else []}
+            if not matched:
+                raise RuntimeError("Подпись не совпадает с данными или не читается КриптоПро: " + code)
+        route = "local"
+        for signer in items:
+            trusted, code, step = run_full_policy(
+                ["-verify", "-detached", "-thumbprint", signer["thumb"], "-errchain", str(source), str(signature)]
+            )
+            if step != "local":
+                route = step
+            if not trusted:
+                return {"ok": True, "trusted": False, "items": items, "code": code, "trust_route": route}
+        return {"ok": True, "trusted": True, "items": items, "code": "", "trust_route": route}
 
 
 def uncoded(value):
@@ -161,8 +214,9 @@ def provider(operation, **args):
         if not ok and code.lower() != "0x8010002c":
             raise RuntimeError("Не удалось открыть хранилище КриптоПро: " + code)
         return {"ok": True, "items": parse_personal(output)}
-    if operation in ("match", "describe", "verify"):
-        return inspect(operation, uncoded(args["data"]), uncoded(args["cms"]))
+    if operation in ("match", "describe", "verify", "verify_new"):
+        return inspect(operation, uncoded(args["data"]), uncoded(args["cms"]),
+                       expected_thumb=args.get("expected_thumb"))
     raise ValueError("Неизвестная операция КриптоПро.")
 
 
@@ -172,8 +226,11 @@ def sign(thumb, payload):
         source = Path(work) / "payload"
         signature = Path(work) / "signature.sgn"
         source.write_bytes(payload)
-        ok, code, _ = run_tool("cryptcp", ["-sign", "-detached", "-thumbprint", thumbprint(thumb),
-                                           "-errchain", "-cadesbes", "-der", str(source), str(signature)])
+        ok, code, _ = run_full_policy(
+            ["-sign", "-detached", "-thumbprint", thumbprint(thumb),
+             "-errchain", "-cadesbes", "-der", str(source), str(signature)],
+            reset_output=signature,
+        )
         if not ok or not signature.is_file() or signature.stat().st_size > 2 * 1024 * 1024:
             raise RuntimeError("КриптоПро не создал подпись: " + code)
         return normalize_sig(signature.read_bytes())

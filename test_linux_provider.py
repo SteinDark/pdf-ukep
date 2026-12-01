@@ -46,6 +46,77 @@ class ProviderTests(unittest.TestCase):
 
 
 
+
+    def test_cache_only_verify_succeeds_without_online_fallback(self):
+        from unittest.mock import call
+        signer = {"thumb": "00112233445566778899AABBCCDDEEFF00112233", "subject": "Test"}
+        with patch.object(provider, "cms_signers", return_value=[signer]), patch.object(provider, "run_tool", return_value=(True, "0", "")) as run:
+            self.assertTrue(provider.inspect("verify", b"pdf", b"cms")["trusted"])
+        self.assertEqual(len(run.call_args_list), 2)
+        self.assertEqual(run.call_args_list[1].args[1][4:6], ["-errchain", "-nonet"])
+
+    def test_verify_falls_back_only_for_missing_cache_data(self):
+        signer = {"thumb": "00112233445566778899AABBCCDDEEFF00112233", "subject": "Test"}
+        scenarios = [
+            ("0x80092013", "", True),
+            ("0x00000002", "chain status 0x1010040", True),
+            ("0x00000002", "chain status 0x1010044", False),
+            ("0x800B010C", "", False),
+            ("0x800B0101", "", False),
+            ("2", "unrecognized option: -nonet", True),
+            ("2", "other failure", False),
+        ]
+        for code, output, fallback in scenarios:
+            with self.subTest(code=code, output=output), patch.object(provider, "cms_signers", return_value=[signer]), patch.object(provider, "run_tool", side_effect=[(True,"0",""), (False,code,output), (True,"0","")]) as run:
+                result = provider.inspect("verify", b"pdf", b"cms")
+                self.assertEqual(result["trusted"], fallback)
+                self.assertEqual(len(run.call_args_list), 3 if fallback else 2)
+                if fallback:
+                    self.assertNotIn("-nonet", run.call_args.args[1])
+                    self.assertIn("-errchain", run.call_args.args[1])
+
+    def test_sign_removes_failed_local_artifact_before_online_fallback(self):
+        from pathlib import Path
+        signature = b"\x30\x03\x02\x01\x01"
+        def fake_run(name, args):
+            self.assertIn("-errchain", args)
+            self.assertNotIn("-norev", args)
+            path = Path(args[-1])
+            if "-nonet" in args:
+                path.write_bytes(b"failed")
+                return False, "0x80092013", ""
+            self.assertFalse(path.exists())
+            path.write_bytes(signature)
+            return True, "0", ""
+        with patch.object(provider, "run_tool", side_effect=fake_run) as run:
+            self.assertEqual(provider.sign("1"*40,b"pdf"),signature)
+        self.assertEqual(run.call_count,2)
+
+
+
+    def test_new_signature_has_one_full_integrity_and_trust_command_on_cache_hit(self):
+        signer = {"thumb": "1"*40, "subject": "Test"}
+        with patch.object(provider, "cms_signers", return_value=[signer]), patch.object(
+            provider, "run_tool", return_value=(True, "0", "")
+        ) as run:
+            result = provider.inspect("verify_new", b"pdf", b"cms", expected_thumb="1"*40)
+        self.assertTrue(result["trusted"])
+        self.assertEqual(result["trust_route"], "local")
+        run.assert_called_once()
+        args = run.call_args.args[1]
+        self.assertIn("-errchain", args)
+        self.assertIn("-nonet", args)
+        self.assertNotIn("-nochain", args)
+
+    def test_unexpected_signer_after_creation_is_rejected_before_any_check(self):
+        with patch.object(provider, "cms_signers", return_value=[{"thumb": "2"*40, "subject": "Test"}]), patch.object(
+            provider, "run_tool"
+        ) as run:
+            with self.assertRaises(RuntimeError):
+                provider.inspect("verify_new", b"pdf", b"cms", expected_thumb="1"*40)
+        run.assert_not_called()
+
+
 class LinuxReleaseTests(unittest.TestCase):
     def test_keeps_windows_and_linux_release_channels_separate(self):
         import json
