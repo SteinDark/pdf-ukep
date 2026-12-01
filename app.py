@@ -371,7 +371,7 @@ class Window:
         self.update_gate=True
         self.update_status.set('Проверка обновлений…')
         self.sync_actions()
-        cache=Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'PDF-UKep' / 'known-update.json'
+        cache=updates.app_cache() / 'known-update.json'
 
         def run():
             try:
@@ -413,13 +413,17 @@ class Window:
             try:
                 previous=Path(sys.executable).resolve()
                 mode=updates.install_mode(previous)
-                if mode:
-                    updates.start_installer(record.version,PUBLIC,previous,mode)
+                if mode or previous.parent==updates.managed_dir().resolve():
+                    blob=updates.read_limited(updates.app_cache()/'known-update.json',updates.MAX_RECORD)
+                    updates.start_managed(record,blob,updates.managed_dir(),PUBLIC)
                 else:
                     target=updates.stage(record,previous)
                     cleanup=updates.cleanup_arguments(previous,PUBLIC)
                     updates.start_verified(record,target,cleanup)
-            except PermissionError:
+            except PermissionError as ex:
+                if updates.is_elevated():
+                    self.events.put(('update_error','Для обновления откройте программу без прав администратора.'))
+                    return
                 self.events.put(('update_error','Нет доступа на запись в папку программы. Скачайте новую версию с GitHub и распакуйте её в доступную папку.'))
             except Exception as ex:
                 self.events.put(('update_error',str(ex) if isinstance(ex,(ValueError,RuntimeError,FileExistsError)) else
@@ -642,6 +646,9 @@ def main():
             root=tk.Tk();root.withdraw();Window(root,update_enabled=False);root.update_idletasks();root.destroy()
             target.write_text('GUI_CADES_OK',encoding='utf-8')
         except Exception as ex: target.write_text('FAILED: '+str(ex),encoding='utf-8')
+        return
+    if (getattr(sys,'frozen',False) and len(sys.argv)==1
+            and updates.run_cached_if_available(Path(sys.executable).resolve(),PUBLIC)):
         return
     root=tk.Tk()
     window=Window(root)

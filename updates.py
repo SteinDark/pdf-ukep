@@ -18,7 +18,7 @@ from urllib.error import URLError
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-VERSION = "0.16"
+VERSION = "0.17"
 REPO = "SteinDark/pdf-ukep"
 LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES = f"https://github.com/{REPO}/releases/download"
@@ -342,7 +342,7 @@ def refresh_desktop_shortcut(exe, desktop=None):
         fn(0x00001000, 0x1005, desktop_path, None)  # SHCNE_UPDATEDIR, PATHW | FLUSHNOWAIT
 
 
-def start_verified(record, target, cleanup=()):
+def preflight(record, target):
     if target.is_symlink() or not record.matches(read_limited(target, record.size)):
         raise ValueError("Файл обновления изменился после загрузки.")
     # A fresh process must load its bundled modules and build its Tk window before handoff.
@@ -356,4 +356,89 @@ def start_verified(record, target, cleanup=()):
             raise RuntimeError("Новая версия не прошла проверку запуска. Прежний файл сохранён.")
     if target.is_symlink() or not record.matches(read_limited(target, record.size)):
         raise ValueError("Файл обновления изменился после проверки.")
-    return subprocess.Popen([str(target), *(cleanup or ("--after-update",))], cwd=target.parent, env=env, creationflags=FLAGS)
+    return env
+
+
+def launch_verified(record, target, args, env=None):
+    if target.is_symlink() or not _regular(target) or not record.matches(read_limited(target, record.size)):
+        raise ValueError("Файл обновления изменился после проверки.")
+    env=env or {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
+    return subprocess.Popen([str(target), *args], cwd=target.parent, env=env, creationflags=FLAGS)
+
+
+def start_verified(record, target, cleanup=()):
+    env=preflight(record,target)
+    return launch_verified(record,target,cleanup or ("--after-update",),env)
+
+
+def is_elevated():
+    import ctypes
+    return os.name=="nt" and bool(ctypes.windll.shell32.IsUserAnAdmin())
+
+
+def app_cache():
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PDF-UKep"
+
+
+def managed_dir():
+    return app_cache() / "app-update"
+
+
+def active_managed(root, floor, public):
+    try:
+        active=root/"active.json"
+        if not _regular(active):
+            return None
+        record=verify(read_limited(active,MAX_RECORD),public)
+        if version_key(record.version)<=version_key(floor):
+            return None
+        target=root/asset_name(record.version)
+        if _regular(target) and record.matches(read_limited(target,record.size)):
+            return record,target
+    except (OSError,ValueError):
+        pass
+    return None
+
+
+def atomic_manifest(path, blob):
+    with tempfile.TemporaryDirectory(prefix=".manifest-",dir=path.parent) as folder:
+        staged=Path(folder)/"manifest"
+        with staged.open("xb") as stream:
+            stream.write(blob)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(staged,path)
+
+
+def start_managed(record, blob, root, public):
+    if is_elevated():
+        raise PermissionError("Для обновления запустите программу без прав администратора.")
+    if verify(blob,public)!=record or version_key(record.version)<=version_key(VERSION):
+        raise ValueError("Доступное обновление не подтверждено.")
+    root.mkdir(parents=True,exist_ok=True)
+    target=stage(record,root/"PDF-UKep.exe")
+    env=preflight(record,target)
+    active=root/"active.json"
+    previous=read_limited(active,MAX_RECORD) if active.is_file() else None
+    atomic_manifest(active,blob)
+    try:
+        return launch_verified(record,target,("--managed-instance",),env)
+    except Exception:
+        if previous is None:
+            active.unlink(missing_ok=True)
+        else:
+            atomic_manifest(active,previous)
+        raise
+
+
+def run_cached_if_available(launcher, public):
+    if is_elevated() or not is_installed(launcher):
+        return False
+    chosen=active_managed(managed_dir(),VERSION,public)
+    if chosen is None:
+        return False
+    try:
+        launch_verified(*chosen,("--managed-instance",))
+        return True
+    except (OSError,ValueError):
+        return False
