@@ -324,9 +324,12 @@ class Window:
         def run():
             try:
                 previous=Path(sys.executable).resolve()
-                target=updates.stage(record,previous)
-                cleanup=updates.cleanup_arguments(previous,PUBLIC)
-                updates.start_verified(record,target,cleanup)
+                if updates.is_installed(previous):
+                    updates.start_installer(record.version,PUBLIC)
+                else:
+                    target=updates.stage(record,previous)
+                    cleanup=updates.cleanup_arguments(previous,PUBLIC)
+                    updates.start_verified(record,target,cleanup)
             except PermissionError:
                 self.events.put(('update_error','Нет доступа на запись в папку программы. Скачайте новую версию с GitHub и распакуйте её в доступную папку.'))
             except Exception as ex:

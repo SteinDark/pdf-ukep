@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
 $data = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $exe = [IO.Path]::GetFullPath([string]$data.exe)
@@ -54,3 +55,4 @@ foreach ($file in $owned) {
     }
 }
 
+[Console]::WriteLine($desktop)

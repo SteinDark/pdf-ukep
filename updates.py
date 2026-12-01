@@ -18,14 +18,16 @@ from urllib.error import URLError
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-VERSION = "0.13"
+VERSION = "0.14"
 REPO = "SteinDark/pdf-ukep"
 LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES = f"https://github.com/{REPO}/releases/download"
 MANIFEST = "update-v1.json"
+SETUP_MANIFEST = "setup-v1.json"
 MAX_EXE = 64 * 1024 * 1024
 MAX_RECORD = 4096
 DOMAIN = b"pdf-ukep/windows-x64/update-v1\x00"
+SETUP_DOMAIN = b"pdf-ukep/windows-x64/setup-v1\x00"
 HOSTS = {"api.github.com", "github.com", "release-assets.githubusercontent.com",
          "objects.githubusercontent.com"}
 FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -42,17 +44,22 @@ def asset_name(version):
     return f"PDF-UKep-{version}.exe"
 
 
+def setup_name(version):
+    version_key(version)
+    return f"PDF-UKep-Setup-{version}.exe"
+
+
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
 
-def make_envelope(key, version, exe):
+def make_envelope(key, version, exe, *, setup=False):
     version_key(version)
     if not 0 < len(exe) <= MAX_EXE:
         raise ValueError("Invalid executable size")
     payload = canonical({"version": version, "size": len(exe), "sha256": hashlib.sha256(exe).hexdigest()})
     return canonical({"payload": base64.b64encode(payload).decode("ascii"),
-                      "signature": base64.b64encode(key.sign(DOMAIN + payload)).decode("ascii")})
+                      "signature": base64.b64encode(key.sign((SETUP_DOMAIN if setup else DOMAIN) + payload)).decode("ascii")})
 
 
 @dataclass(frozen=True)
@@ -65,7 +72,7 @@ class Manifest:
         return len(content) == self.size and hashlib.sha256(content).hexdigest() == self.sha256
 
 
-def verify(blob, public):
+def verify(blob, public, *, setup=False):
     try:
         if len(blob) > MAX_RECORD:
             raise ValueError()
@@ -74,7 +81,7 @@ def verify(blob, public):
             raise ValueError()
         payload = base64.b64decode(signed["payload"], validate=True)
         sig = base64.b64decode(signed["signature"], validate=True)
-        Ed25519PublicKey.from_public_bytes(public).verify(sig, DOMAIN + payload)
+        Ed25519PublicKey.from_public_bytes(public).verify(sig, (SETUP_DOMAIN if setup else DOMAIN) + payload)
         fields = json.loads(payload)
         if (set(fields) != {"version", "size", "sha256"} or canonical(fields) != payload
                 or type(fields["size"]) is not int or not 0 < fields["size"] <= MAX_EXE
@@ -160,6 +167,49 @@ def check(current, cache, public, download=fetch):
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         pass
     return best if best and version_key(best.version) > version_key(current) else None
+
+
+def is_installed(exe, localappdata=None):
+    base = localappdata or os.environ.get("LOCALAPPDATA")
+    if not base:
+        return False
+    expected = Path(base) / "Programs" / "PDF-UKep" / "PDF-UKep.exe"
+    return exe.resolve() == expected.resolve()
+
+
+def stage_installer(version, folder, public, download=fetch):
+    filename = setup_name(version)
+    release = f"{RELEASES}/v{version}"
+    record = verify(download(f"{release}/{SETUP_MANIFEST}", MAX_RECORD), public, setup=True)
+    if record.version != version:
+        raise ValueError("Установщик не соответствует выбранной версии.")
+    data = download(f"{release}/{filename}", record.size)
+    if not record.matches(data):
+        raise ValueError("Подлинность установщика не подтверждена.")
+    target = folder / filename
+    with target.open("xb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return target
+
+
+def start_installer(version, public):
+    # Use a fresh private temp directory. Keep it until Setup completes;
+    # Inno needs its executable while the wizard is open.
+    folder = Path(tempfile.mkdtemp(prefix="pdf-ukep-setup-"))
+    try:
+        target = stage_installer(version, folder, public)
+        if getattr(sys, "frozen", False):
+            import ctypes
+            ctypes.windll.kernel32.SetDllDirectoryW(None)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI_")}
+        return subprocess.Popen([str(target), "/CURRENTUSER", "/NORESTART"],
+                                cwd=folder, env=env)
+    except Exception:
+        (folder / setup_name(version)).unlink(missing_ok=True)
+        folder.rmdir()
+        raise
 
 
 def stage(record, previous, download=fetch):
@@ -252,6 +302,14 @@ def refresh_desktop_shortcut(exe, desktop=None):
                             creationflags=FLAGS, timeout=15)
     if result.returncode:
         raise RuntimeError("Desktop shortcut could not be written")
+    import ctypes
+    fn = ctypes.windll.shell32.SHChangeNotify
+    fn.argtypes = [ctypes.c_long, ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_void_p]
+    fn.restype = None
+    # Update the Explorer view, including a redirected Desktop.
+    desktop_path = result.stdout.decode("utf-8-sig").strip()
+    if desktop_path:
+        fn(0x00001000, 0x1005, desktop_path, None)  # SHCNE_UPDATEDIR, PATHW | FLUSHNOWAIT
 
 
 def start_verified(record, target, cleanup=()):
