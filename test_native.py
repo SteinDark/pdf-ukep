@@ -4,7 +4,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import Encoding,pkcs7
-from app import provider,b64
+from app import provider,b64,provider_batch
 from test_pdfsign import fixture
 from pdfsign import prepare,inspection
 
@@ -25,7 +25,14 @@ class NativeVerification(unittest.TestCase):
             self.assertFalse(result['trusted'])
         original=fixture()
         companion=cms(original)
-        check(original,companion)
+        from unittest.mock import patch
+        import subprocess
+        with patch("app.subprocess.Popen", wraps=subprocess.Popen) as child:
+            with provider_batch():
+                check(original,companion)
+                with self.assertRaises(RuntimeError):check(original+b'tamper',companion)
+                check(original,companion)
+            self.assertEqual(child.call_count,1)
         record=provider('describe',data=b64(original),cms=b64(companion))
         self.assertTrue(record['matched'])
         self.assertEqual([x['name'] for x in record['items']],['Synthetic PDF test'])

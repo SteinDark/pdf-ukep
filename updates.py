@@ -18,7 +18,7 @@ from urllib.error import URLError
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-VERSION = "0.15"
+VERSION = "0.16"
 REPO = "SteinDark/pdf-ukep"
 LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES = f"https://github.com/{REPO}/releases/download"

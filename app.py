@@ -1,5 +1,6 @@
 import base64, json, os, queue, subprocess, sys, threading, webbrowser
 import updates
+from contextlib import contextmanager
 import ui_theme
 from update_public_key import PUBLIC
 from pathlib import Path
@@ -11,24 +12,111 @@ from stamp_pdf import stamp_pages,visible_copy
 from pdfsign import (LIMIT,bounded_read,hold_copy,inspection,normalize_sig,
                      sign_into_folder,sign_replacement,SigningRestricted)
 
-def provider(operation, **args):
+_provider_context=threading.local()
+
+
+def provider_command(server=False):
     script=Path(__file__).with_name('provider.ps1').read_text(encoding='utf-8-sig')
+    if server:
+        script='& {\n'+script+'\n} -Server'
     ps=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
     encoded=base64.b64encode(script.encode('utf-16le')).decode()
-    cmd=[str(ps),'-NoProfile','-NoLogo','-STA','-EncodedCommand',encoded]
-    # Prevent a freezer's DLL directory from leaking into Windows PowerShell.
     if getattr(sys,'frozen',False):
         import ctypes
         ctypes.windll.kernel32.SetDllDirectoryW(None)
-    try:
-        run=subprocess.run(cmd,input=json.dumps({'operation':operation,**args}).encode(),
-                           capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW,
-                           timeout=600,check=False)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError('КриптоПро не ответил за 10 минут.') from None
-    try: result=json.loads(run.stdout.decode('utf-8-sig').strip())
+    return [str(ps),'-NoProfile','-NoLogo','-STA','-EncodedCommand',encoded]
+
+
+class SignatureSession:
+    """One private, bounded verification process for the current batch."""
+    def __init__(self):
+        self.child=None
+        self.requests=queue.Queue()
+        self.responses=queue.Queue()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self,*exc):
+        self.close()
+
+    def close(self):
+        child=self.child
+        self.child=None
+        if child is not None:
+            self.requests.put(None)
+            try:
+                child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
+
+    def exchange(self,data):
+        if self.child is None:
+            child=subprocess.Popen(provider_command(server=True),stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+            self.child=child
+            self.requests=requests=queue.Queue()
+            self.responses=responses=queue.Queue()
+            def pipe():
+                try:
+                    with child.stdin,child.stdout:
+                        while True:
+                            request=requests.get()
+                            if request is None:
+                                return
+                            child.stdin.write(request+b'\n')
+                            child.stdin.flush()
+                            result=child.stdout.readline(4*1024*1024+1)
+                            if not result or not result.endswith(b'\n') or len(result)>4*1024*1024:
+                                raise OSError('Invalid verification response')
+                            responses.put(result)
+                except OSError:
+                    responses.put(None)
+            threading.Thread(target=pipe,daemon=True).start()
+        self.requests.put(data)
+        try:
+            response=self.responses.get(timeout=600)
+        except queue.Empty:
+            self.close()
+            raise RuntimeError('КриптоПро не ответил за 10 минут.') from None
+        if response is None:
+            self.close()
+            raise RuntimeError('Процесс проверки подписи завершился без результата.')
+        return response
+
+
+@contextmanager
+def provider_batch():
+    if getattr(_provider_context,'session',None) is not None:
+        yield
+        return
+    with SignatureSession() as session:
+        _provider_context.session=session
+        try:
+            yield
+        finally:
+            del _provider_context.session
+
+
+def provider(operation, **args):
+    data=json.dumps({'operation':operation,**args}).encode()
+    session=getattr(_provider_context,'session',None)
+    if session is not None and operation in ('verify','match','describe'):
+        stdout=session.exchange(data)
+        status=0
+    else:
+        try:
+            run=subprocess.run(provider_command(),input=data,capture_output=True,
+                               creationflags=subprocess.CREATE_NO_WINDOW,timeout=600,check=False)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError('КриптоПро не ответил за 10 минут.') from None
+        stdout=run.stdout
+        status=run.returncode
+    try: result=json.loads(stdout.decode('utf-8-sig').strip())
     except (UnicodeError,ValueError): raise RuntimeError('КриптоПро не вернул результат. Проверьте установку CSP и CAdES.') from None
-    if run.returncode or not result.get('ok'):
+    if status or not result.get('ok'):
         stage={'context':'подключение к КриптоПро','certificate':'выбор сертификата','sign':'подписание',
                'verify':'контроль созданной подписи','signature':'криптографическая проверка','trust':'проверка сертификата'}
         code=result.get('code','')
@@ -349,7 +437,9 @@ class Window:
         if self.busy or self.update_gate:return
         self.stop.clear();self.active(True)
         def run():
-            try: fn()
+            try:
+                with provider_batch():
+                    fn()
             except Exception as ex:self.events.put(('log',key,str(ex)))
             finally:self.events.put(('idle',))
         threading.Thread(target=run,daemon=True).start()

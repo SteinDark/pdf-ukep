@@ -1,17 +1,19 @@
-﻿$ErrorActionPreference='Stop'
+param([switch]$Server)
+$ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 [Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+function Invoke-Request([string]$InputJson) {
 $stage='context'
 $store=$null
 try {
-    $req=[Console]::In.ReadToEnd() | ConvertFrom-Json
+    $req=$InputJson | ConvertFrom-Json
     if($req.operation -eq 'probe'){
         $null=New-Object -ComObject CAdESCOM.CadesSignedData
         $null=New-Object -ComObject CAdESCOM.CPSigner
         $null=New-Object -ComObject CAdESCOM.Store
         [Console]::WriteLine('{"ok":true}')
-        exit 0
+        return 0
     }
     if($req.operation -eq 'list'){
         $store=[Security.Cryptography.X509Certificates.X509Store]::new('My','CurrentUser')
@@ -26,7 +28,7 @@ try {
             }
         })
         [Console]::WriteLine((ConvertTo-Json -InputObject @{ok=$true;items=$items} -Depth 4 -Compress))
-        exit 0
+        return 0
     }
     if($req.operation -in 'match','describe'){
         Add-Type -AssemblyName System.Security
@@ -46,7 +48,7 @@ try {
             })
         }
         [Console]::WriteLine((ConvertTo-Json -InputObject @{ok=$true;matched=$matched;items=$items} -Depth 4 -Compress))
-        exit 0
+        return 0
     }
     if($req.operation -eq 'verify'){
         if(!$req.cms -or !$req.data){throw 'Invalid request'}
@@ -71,7 +73,7 @@ try {
             $trustCode='{0:X8}' -f $ex.HResult
         }
         [Console]::WriteLine((ConvertTo-Json -InputObject @{ok=$true;trusted=$trusted;items=$items;code=$trustCode} -Depth 4 -Compress))
-        exit 0
+        return 0
     }
 
     throw 'Invalid request'
@@ -79,7 +81,15 @@ try {
     $err=$_.Exception
     while($err.InnerException){$err=$err.InnerException}
     [Console]::WriteLine((ConvertTo-Json -InputObject @{ok=$false;stage=$stage;code=('{0:X8}' -f $err.HResult)} -Compress))
-    exit 1
+    return 1
 } finally {
     if($store){try{$store.Close()}catch{}}
+}}
+if ($Server) {
+    while ($null -ne ($line = [Console]::In.ReadLine())) {
+        $null = Invoke-Request $line
+        [Console]::Out.Flush()
+    }
+    exit 0
 }
+exit (Invoke-Request ([Console]::In.ReadToEnd()))
