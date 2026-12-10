@@ -11,6 +11,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from batchfolders import plan_batch,ensure_branch,resolve_companions,create_batch_root
 from folder_prefs import load_paths,save_paths
+from merge_pdf import assemble
+from merge_tab import MergeTab
 from stamp_info import SignerLabel,clean_name,collect_previous
 from stamp_pdf import stamp_pages,visible_copy
 from pdfsign import (LIMIT,bounded_read,hold_copy,inspection,normalize_sig,
@@ -329,7 +331,9 @@ class Window:
         book.enable_traversal()
         self.book=book
         sign=ttk.Frame(book,padding=(12,8));ver=ttk.Frame(book,padding=(12,8))
-        book.add(sign,text='Подписание');book.add(ver,text='Проверка')
+        self.certificate=tk.StringVar()
+        self.merge_tab=MergeTab(book,self.certificate,self.stamp,self.refresh,self.begin_merge)
+        book.add(sign,text='Подписание');book.add(self.merge_tab,text='Объединение');book.add(ver,text='Проверка')
         if self.update_enabled:
             self.update_tab=ttk.Frame(book,padding=12)
             book.add(self.update_tab,text='Обновления')
@@ -345,7 +349,7 @@ class Window:
         ui_theme.heading(self.about_tab,'Подпись PDF • УКЭП','Windows x64')
         ttk.Label(self.about_tab,text=f'Версия {updates.VERSION}  ·  Автор: SteinDark',
                   style='Section.TLabel').pack(anchor='w',pady=(2,10))
-        ttk.Label(self.about_tab,text='Пакетное подписание PDF и проверка электронных подписей.\n'
+        ttk.Label(self.about_tab,text='Объединение файлов, пакетное подписание PDF и проверка электронных подписей.\n'
                   'Поддерживаются подписи внутри PDF и отдельные файлы SIG.',
                   style='Status.TLabel',justify='left',wraplength=580).pack(fill='x',pady=(0,8))
         ttk.Label(self.about_tab,text='Для подписания нужны КриптоПро CSP, CAdES и доступ к закрытому ключу.',
@@ -361,7 +365,7 @@ class Window:
         ttk.Checkbutton(line,text='Плашка с подписантами',variable=self.stamp).pack(side='left',padx=12)
         line=ttk.Frame(sign);line.pack(fill='x',pady=3)
         ttk.Label(line,text='Сертификат',width=17).pack(side='left')
-        self.combo=ttk.Combobox(line,state='readonly');self.combo.pack(side='left',fill='x',expand=True)
+        self.combo=ttk.Combobox(line,state='readonly',textvariable=self.certificate);self.combo.pack(side='left',fill='x',expand=True)
         ttk.Button(line,text='Обновить',command=self.refresh).pack(side='left',padx=(8,0))
         line=ttk.Frame(sign);line.pack(fill='x',pady=(5,4))
         self.start=ttk.Button(line,text='Подписать папку',command=self.begin_sign,style='Primary.TButton');self.start.pack(side='left')
@@ -421,6 +425,9 @@ class Window:
         try:box.delete('1.0','end')
         finally:box.configure(state='disabled')
     def log(self,key,msg):
+        if key=='merge':
+            self.merge_tab.status.set(msg)
+            return
         box=self.loggers[key];box.configure(state='normal');box.insert('end',msg+'\n');box.see('end');box.configure(state='disabled')
     def folder(self,v):
         options={'mustexist':True,'parent':self.root}
@@ -435,6 +442,7 @@ class Window:
     def sync_actions(self):
         for widget in (self.start,self.verify_button):
             widget.configure(state='disabled' if self.busy or self.update_gate else 'normal')
+        self.merge_tab.sync(self.busy or self.update_gate)
         if self.update_enabled:
             self.update_button.configure(state='disabled' if self.busy or self.update_running else 'normal')
 
@@ -558,7 +566,9 @@ class Window:
                     self.root.destroy()
                     return
                 if k=='certs':
-                    self.certs=a[0]; self.combo['values']=[c['subject']+' | '+c['issuer']+' | до '+c['until']+' | '+c['thumb'][-8:] for c in self.certs]
+                    self.certs=a[0]
+                    names=[c['subject']+' | '+c['issuer']+' | до '+c['until']+' | '+c['thumb'][-8:] for c in self.certs]
+                    self.combo['values']=self.merge_tab.combo['values']=names
                     self.combo.set('')
                     if not self.certs:self.log('sign','В «Личных» Windows не найден действующий ГОСТ‑сертификат с закрытым ключом. Подключите Рутокен и проверьте регистрацию сертификата в КриптоПро.')
                 if k=='planned':self.root.after(100,self.confirm_batch,*a)
@@ -572,6 +582,38 @@ class Window:
                     finally:ready.set()
         except queue.Empty:pass
         self.root.after(100,self.pump)
+
+    def begin_merge(self, paths, destination, cert_index):
+        if self.busy or self.update_gate:
+            return
+        if cert_index is not None and not 0 <= cert_index < len(self.certs):
+            self.merge_tab.status.set('Для подписания выберите действующий сертификат.')
+            return
+        certificate=self.certs[cert_index] if cert_index is not None else None
+        want_stamp=self.stamp.get() if certificate is not None else False
+        self.merge_tab.status.set('Подготовка к объединению…')
+
+        def progress(text):
+            if self.stop.is_set():
+                raise ValueError('Объединение остановлено.')
+            self.events.put(('log','merge',text))
+
+        def stamp():
+            name=clean_name(certificate['subject'])
+            if not name:
+                raise ValueError('В выбранном сертификате не указано имя.')
+            label=SignerLabel(name,'current',certificate['thumb'],certificate['serial'],
+                              certificate['valid_from'],certificate['until'])
+            return stamp_pages([label],0,preview=False)
+
+        def work():
+            signer=(lambda data:sign_with(certificate['thumb'],data)) if certificate is not None else None
+            assemble(paths,destination,signer=signer,stamp=stamp if want_stamp else None,on_status=progress)
+            action='PDF подписан' if certificate is not None else 'PDF сохранён'
+            self.events.put(('log','merge',f'{action}\n{destination}'))
+
+        self.worker(work,'merge')
+
     def begin_sign(self):
         if self.busy or self.update_gate:return
         if not self.inp.get() or not self.out.get() or self.combo.current()<0:

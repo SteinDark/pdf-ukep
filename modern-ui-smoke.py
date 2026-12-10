@@ -16,11 +16,11 @@ try:
         assert ttk.Style(root).lookup("Primary.TButton","background") == ACCENT
         assert w.loggers["sign"].cget("background") != SURFACE
         assert root.winfo_children() == [w.book]
-        assert [w.book.tab(x,"text") for x in w.book.tabs()] == ["Подписание","Проверка","Обновления","О программе"]
+        assert [w.book.tab(x,"text") for x in w.book.tabs()] == ["Подписание","Объединение","Проверка","Обновления","О программе"]
         assert w.auto_clear_sign.get()
-        w.book.select(3)
+        w.book.select(w.about_tab)
         root.update()
-        tab=root.nametowidget(w.book.tabs()[3])
+        tab=w.about_tab
         labels=[str(c.cget("text")) for c in tab.winfo_children() if isinstance(c,ttk.Label)]
         assert any("SteinDark" in t for t in labels)
         from updates import VERSION

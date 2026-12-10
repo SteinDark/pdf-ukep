@@ -132,6 +132,21 @@ def stamp_unsigned_detached(source,pages):
         raise ValueError('Не удалось безопасно добавить штамп в PDF.')
     return result
 
+def sign_embedded(data, signer, *, stamp=None):
+    draft=prepare(data,stamp_pages=stamp() if stamp else None)
+    payload=draft.payload(); cms=signer(payload)
+    result=draft.finish(cms)
+    if extract(result,draft.name)!=(payload,cms):
+        raise ValueError('Встроенная подпись не прошла проверку целостности.')
+    before=inspection(data)
+    after=inspection(result)
+    same=lambda x:{(i.name,i.payload,i.cms) for i in x if not i.error}
+    if (any(i.error for i in after) or len(after)!=len(before)+1
+            or not same(before).issubset(same(after))):
+        raise ValueError('Не удалось подтвердить сохранение прежних подписей.')
+    return result
+
+
 def sign_one(source,directory,mode,signer,*,output_name=None,on_input=None,stamp=None):
     if mode not in ('embedded','detached'): raise ValueError('Неизвестный режим.')
     source=Path(source)
@@ -147,17 +162,7 @@ def sign_one(source,directory,mode,signer,*,output_name=None,on_input=None,stamp
         if pages is not None: data=stamp_unsigned_detached(data,pages)
         result=signer(data)
     else:
-        draft=prepare(data,stamp_pages=stamp() if stamp else None)
-        payload=draft.payload(); cms=signer(payload)
-        result=draft.finish(cms)
-        if extract(result,draft.name)!=(payload,cms):
-            raise ValueError('Встроенная подпись не прошла проверку целостности.')
-        before=inspection(data)
-        after=inspection(result)
-        same=lambda x:{(i.name,i.payload,i.cms) for i in x if not i.error}
-        if (any(i.error for i in after) or len(after)!=len(before)+1
-                or not same(before).issubset(same(after))):
-            raise ValueError('Не удалось подтвердить сохранение прежних подписей.')
+        result=sign_embedded(data,signer,stamp=stamp)
     publish(dest,result)
     return dest
 
